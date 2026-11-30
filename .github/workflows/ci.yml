@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install development tools
+        run: python3 -m pip install --upgrade pip ruff mypy pytest
+
+      - name: Lint with ruff
+        run: ruff check src tst
+
+      - name: Type-check with mypy
+        run: mypy src tst
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: CLI smoke test
+        run: python3 -m src.cli --dataset all --cost-bps 10 --mc-trials 500 --no-write

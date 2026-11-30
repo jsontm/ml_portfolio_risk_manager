@@ -1,382 +1,364 @@
-from src.model.epsilon_greedy import StockHistoryArm, EpsilonGreedy
-from src.model.follow_the_regularized_leader import FollowTheRegularizedLeader
-from src.data.json_functions import StockInfo
-from src.reporting.report_helpers import epsilon_greedy_output_formatted, ftrl_output_formatted
-
-number_of_entries = 1000
-
-apple = StockInfo("AAPL", number_of_entries)
-print(apple.ticker + ": " + apple.total_cumulative_gain_string)
-
-microsoft = StockInfo("MSFT", number_of_entries)
-print(microsoft.ticker + ": " + microsoft.total_cumulative_gain_string)
-
-intel = StockInfo("INTC", number_of_entries)
-print(intel.ticker + ": " + intel.total_cumulative_gain_string)
-
-google = StockInfo("GOOGL", number_of_entries)
-print(google.ticker + ": " + google.total_cumulative_gain_string)
-
-amazon = StockInfo("AMZN", number_of_entries)
-print(amazon.ticker + ": " + amazon.total_cumulative_gain_string)
-
-stock_set_increasing = [apple.gain_list, google.gain_list, amazon.gain_list, intel.gain_list, microsoft.gain_list]
-arms = list(map(lambda mu: StockHistoryArm(mu), stock_set_increasing))
-
-f = open("../data/output/epsilon_greedy_increasing_stocks.csv", "w")
-
-for epsilon in [0.1, 0.2, 0.3, 0.4, 0.5]:
-    epsilon_greedy_instance = EpsilonGreedy(epsilon, [], [])
-    results = epsilon_greedy_output_formatted(epsilon_greedy_instance, arms, number_of_entries - 1)
-    for i in range(len(results[0])):
-        f.write(str(epsilon) + ',' + str(results[0][i]) + ',' + str(results[1][i]) + ',' + str(round(results[2][i], 4)) + ',' + str(round(results[3][i], 4)) + '\n')
-
-f.close()
-
-f = open("../data/output/ftrl_increasing_stocks_opg.csv", "w")
-
-ftr1_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-
-ftrl_instances = [ftr1_instance1, ftr1_instance2, ftr1_instance3, ftr1_instance4, ftr1_instance5]
-
-results = ftrl_output_formatted(ftrl_instances, stock_set_increasing, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftr1_instance1
-del ftr1_instance2
-del ftr1_instance3
-del ftr1_instance4
-del ftr1_instance5
-del ftrl_instances
-del results
-
-f.close()
-
-f = open("../data/output/ftl_increasing_stocks.csv", "w")
-
-ftr1_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftr1_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftr1_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftr1_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftr1_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-
-ftrl_instances = [ftr1_instance1, ftr1_instance2, ftr1_instance3, ftr1_instance4, ftr1_instance5]
-
-results = ftrl_output_formatted(ftrl_instances, stock_set_increasing, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftr1_instance1
-del ftr1_instance2
-del ftr1_instance3
-del ftr1_instance4
-del ftr1_instance5
-del ftrl_instances
-del results
-
-f.close()
-
-f = open("../data/output/ftrl_increasing_stocks_rda.csv", "w")
-
-ftr1_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftr1_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-
-ftrl_instances = [ftr1_instance1, ftr1_instance2, ftr1_instance3, ftr1_instance4, ftr1_instance5]
-
-results = ftrl_output_formatted(ftrl_instances, stock_set_increasing, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftr1_instance1
-del ftr1_instance2
-del ftr1_instance3
-del ftr1_instance4
-del ftr1_instance5
-del ftrl_instances
-
-f.close()
-
-
-number_of_entries = 950
-
-twitter = StockInfo("TWTR", number_of_entries)
-print(twitter.ticker + ": " + twitter.total_cumulative_gain_string)
-
-tesla = StockInfo("TSLA", number_of_entries)
-print(tesla.ticker + ": " + tesla.total_cumulative_gain_string)
-
-fitbit = StockInfo("FIT", number_of_entries)
-print(fitbit.ticker + ": " + fitbit.total_cumulative_gain_string)
-
-altaba = StockInfo("AABA", number_of_entries)
-print(altaba.ticker + ": " + altaba.total_cumulative_gain_string)
-
-general_electric = StockInfo("GE", number_of_entries)
-print(general_electric.ticker + ": " + general_electric.total_cumulative_gain_string)
-
-stock_set_mixed = [twitter.gain_list, altaba.gain_list, general_electric.gain_list, fitbit.gain_list, tesla.gain_list]
-arms = list(map(lambda mu: StockHistoryArm(mu), stock_set_mixed))
-
-
-f = open("../data/output/epsilon_greedy_mixed_stocks.csv", "w")
-
-for epsilon in [0.1, 0.2, 0.3, 0.4, 0.5]:
-    epsilon_greedy_instance = EpsilonGreedy(epsilon, [], [])
-    results = epsilon_greedy_output_formatted(epsilon_greedy_instance, arms, number_of_entries - 1)
-    for i in range(len(results[0])):
-        f.write(str(epsilon) + ',' + str(results[0][i]) + ',' + str(results[1][i]) + ',' + str(round(results[2][i], 4)) + ',' + str(round(results[3][i], 4)) + '\n')
-
-f.close()
-
-f = open("../data/output/ftrl_mixed_stocks_opg.csv", "w")
-
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-
-ftrl_instances2 = [ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10]
-
-results = ftrl_output_formatted(ftrl_instances2, stock_set_mixed, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instances2
-del results
-
-f.close()
-
-
-f = open("../data/output/ftl_mixed_stocks.csv", "w")
-
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-
-ftrl_instances2 = [ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10]
-
-results = ftrl_output_formatted(ftrl_instances2, stock_set_mixed, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instances2
-del results
-
-f.close()
-
-f = open("../data/output/ftrl_mixed_stocks_rda.csv", "w")
-
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-
-ftrl_instances2 = [ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10]
-
-results = ftrl_output_formatted(ftrl_instances2, stock_set_mixed, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instances2
-del results
-
-f.close()
-
-number_of_entries = 950
-
-qualcomm = StockInfo("QCOM", number_of_entries)
-print(qualcomm.ticker + ": " + qualcomm.total_cumulative_gain_string)
-
-sony = StockInfo("SNE", number_of_entries)
-print(sony.ticker + ": " + sony.total_cumulative_gain_string)
-
-cisco = StockInfo("CSCO", number_of_entries)
-print(cisco.ticker + ": " + cisco.total_cumulative_gain_string)
-
-activision = StockInfo("ATVI", number_of_entries)
-print(activision.ticker + ": " + activision.total_cumulative_gain_string)
-
-xilinx = StockInfo("XLNX", number_of_entries)
-print(xilinx.ticker + ": " + xilinx.total_cumulative_gain_string)
-
-stock_set_big = [apple.gain_list, google.gain_list, amazon.gain_list, intel.gain_list, microsoft.gain_list, twitter.gain_list, altaba.gain_list, general_electric.gain_list, fitbit.gain_list, tesla.gain_list, qualcomm.gain_list, sony.gain_list, cisco.gain_list, activision.gain_list, xilinx.gain_list]
-arms = list(map(lambda mu: StockHistoryArm(mu), stock_set_big))
-
-f = open("../data/output/epsilon_greedy_big_stocks.csv", "w")
-
-for epsilon in [0.1, 0.2, 0.3, 0.4, 0.5]:
-    epsilon_greedy_instance = EpsilonGreedy(epsilon, [], [])
-    results = epsilon_greedy_output_formatted(epsilon_greedy_instance, arms, number_of_entries - 1)
-    for i in range(len(results[0])):
-        f.write(str(epsilon) + ',' + str(results[0][i]) + ',' + str(results[1][i]) + ',' + str(round(results[2][i], 4)) + ',' + str(round(results[3][i], 4)) + '\n')
-
-f.close()
-
-f = open("../data/output/ftl_big_stocks.csv", "w")
-
-ftrl_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance11 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance12 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance13 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance14 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-ftrl_instance15 = FollowTheRegularizedLeader(0.05, 1.0, 0.0, 0.0, 1, "OPG", [0])
-
-ftrl_instances3 = [ftrl_instance1, ftrl_instance2, ftrl_instance3, ftrl_instance4, ftrl_instance5, ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10, ftrl_instance11, ftrl_instance12, ftrl_instance13, ftrl_instance14, ftrl_instance15]
-
-results = ftrl_output_formatted(ftrl_instances3, stock_set_big, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance1
-del ftrl_instance2
-del ftrl_instance3
-del ftrl_instance4
-del ftrl_instance5
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instance11
-del ftrl_instance12
-del ftrl_instance13
-del ftrl_instance14
-del ftrl_instance15
-del ftrl_instances3
-del results
-
-f.close()
-
-
-f = open("../data/output/ftrl_big_stocks_rda.csv", "w")
-
-ftrl_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance11 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance12 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance13 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance14 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-ftrl_instance15 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "RDA", [0])
-
-ftrl_instances3 = [ftrl_instance1, ftrl_instance2, ftrl_instance3, ftrl_instance4, ftrl_instance5, ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10, ftrl_instance11, ftrl_instance12, ftrl_instance13, ftrl_instance14, ftrl_instance15]
-
-results = ftrl_output_formatted(ftrl_instances3, stock_set_big, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance1
-del ftrl_instance2
-del ftrl_instance3
-del ftrl_instance4
-del ftrl_instance5
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instance11
-del ftrl_instance12
-del ftrl_instance13
-del ftrl_instance14
-del ftrl_instance15
-del ftrl_instances3
-del results
-
-f.close()
-
-f = open("../data/output/ftrl_big_stocks_opg.csv", "w")
-
-ftrl_instance1 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance2 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance3 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance4 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance5 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance6 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance7 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance8 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance9 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance10 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance11 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance12 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance13 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance14 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-ftrl_instance15 = FollowTheRegularizedLeader(0.05, 1.0, 1.0, 1.0, 1, "OPG", [0])
-
-ftrl_instances3 = [ftrl_instance1, ftrl_instance2, ftrl_instance3, ftrl_instance4, ftrl_instance5, ftrl_instance6, ftrl_instance7, ftrl_instance8, ftrl_instance9, ftrl_instance10, ftrl_instance11, ftrl_instance12, ftrl_instance13, ftrl_instance14, ftrl_instance15]
-
-results = ftrl_output_formatted(ftrl_instances3, stock_set_big, number_of_entries - 1)
-
-for i in range(len(results[0])):
-    f.write(str(results[0][i]) + "," + str(results[1][i]) + "," + str(round(results[2][i], 4)) + "," + str(round(results[3][i], 4)) + "\n")
-
-del ftrl_instance1
-del ftrl_instance2
-del ftrl_instance3
-del ftrl_instance4
-del ftrl_instance5
-del ftrl_instance6
-del ftrl_instance7
-del ftrl_instance8
-del ftrl_instance9
-del ftrl_instance10
-del ftrl_instance11
-del ftrl_instance12
-del ftrl_instance13
-del ftrl_instance14
-del ftrl_instance15
-del ftrl_instances3
-del results
-
-f.close()
+"""Modular benchmark runner generating headed CSVs and summary_report.json."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
+from src.data.json_functions import AlignedStockDataset
+from src.model.portfolio_oco import (
+    EpsilonGreedyPortfolio,
+    EqualWeightPortfolio,
+    ExponentiatedGradientPortfolio,
+    FollowTheLeaderPortfolio,
+    FTRLPredictorPortfolio,
+    PortfolioStrategy,
+    RiskManagedPortfolio,
+    SimplexFTRLPortfolio,
+)
+from src.reporting.metrics import (
+    BacktestResult,
+    PortfolioMetrics,
+    compute_portfolio_metrics,
+    run_portfolio_backtest,
+    simulate_random_choice_baseline,
+)
+from src.reporting.report_helpers import (
+    write_backtest_csv,
+    write_epsilon_sweep_csv,
+    write_summary_json,
+)
+
+DEFAULT_OUTPUT_DIR: Path = REPO_ROOT / "src" / "data" / "output"
+EPSILON_SWEEP_VALUES: tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5)
+
+DATASETS: dict[str, tuple[tuple[str, ...], int]] = {
+    "increasing": (("AAPL", "GOOGL", "AMZN", "INTC", "MSFT"), 1000),
+    "mixed": (("TWTR", "AABA", "GE", "FIT", "TSLA"), 950),
+    "big": (
+        (
+            "AAPL",
+            "GOOGL",
+            "AMZN",
+            "INTC",
+            "MSFT",
+            "TWTR",
+            "AABA",
+            "GE",
+            "FIT",
+            "TSLA",
+            "QCOM",
+            "SNE",
+            "CSCO",
+            "ATVI",
+            "XLNX",
+        ),
+        950,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class DatasetBenchmarkReport:
+    """Structured results for one dataset across all benchmarked strategies."""
+
+    dataset_name: str
+    tickers: tuple[str, ...]
+    start_date: str
+    end_date: str
+    n_periods: int
+    cost_bps: float
+    mc_trials: int
+    mc_median_return: float
+    mc_mean_return: float
+    anomaly_count: int
+    metrics: tuple[PortfolioMetrics, ...]
+    written_files: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dataset": self.dataset_name,
+            "tickers": list(self.tickers),
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "n_periods": self.n_periods,
+            "cost_bps": self.cost_bps,
+            "mc_trials": self.mc_trials,
+            "mc_median_return": self.mc_median_return,
+            "mc_mean_return": self.mc_mean_return,
+            "anomaly_count": self.anomaly_count,
+            "strategies": [m.to_dict() for m in self.metrics],
+            "written_files": list(self.written_files),
+        }
+
+
+def build_default_strategies(*, seed: int = 42) -> list[tuple[str, PortfolioStrategy]]:
+    """Build the canonical portfolio strategy suite with output CSV filename keys."""
+    return [
+        ("equal_weight", EqualWeightPortfolio(name="equal_weight")),
+        ("ftl", FollowTheLeaderPortfolio(mode="best_asset", name="ftl_best_asset")),
+        ("ftl_simplex", FollowTheLeaderPortfolio(mode="simplex", name="ftl_simplex_bcrp")),
+        (
+            "simplex_ftrl_entropic",
+            SimplexFTRLPortfolio(regularizer="entropic", eta=0.5, name="simplex_ftrl_entropic"),
+        ),
+        (
+            "simplex_ftrl_euclidean",
+            SimplexFTRLPortfolio(regularizer="euclidean", eta=0.5, name="simplex_ftrl_euclidean"),
+        ),
+        (
+            "exponentiated_gradient",
+            ExponentiatedGradientPortfolio(eta=0.5, name="exponentiated_gradient"),
+        ),
+        (
+            "ftrl_opg",
+            FTRLPredictorPortfolio(
+                reg_func="FTRL_PROXIMAL",
+                loss="huber",
+                alpha=0.1,
+                beta=1.0,
+                l1=0.005,
+                l2=0.5,
+                huber_delta=0.05,
+                allocation="softmax",
+                temperature=10.0,
+                name="ftrl_opg",
+            ),
+        ),
+        (
+            "ftrl_rda",
+            FTRLPredictorPortfolio(
+                reg_func="RDA",
+                loss="huber",
+                alpha=0.1,
+                beta=1.0,
+                l1=0.005,
+                l2=0.5,
+                huber_delta=0.05,
+                allocation="softmax",
+                temperature=10.0,
+                name="ftrl_rda",
+            ),
+        ),
+        (
+            "ftrl_xiao_rda",
+            FTRLPredictorPortfolio(
+                reg_func="XIAO_RDA",
+                loss="huber",
+                alpha=0.1,
+                beta=1.0,
+                l1=0.001,
+                l2=0.5,
+                huber_delta=0.05,
+                allocation="softmax",
+                temperature=10.0,
+                name="ftrl_xiao_rda",
+            ),
+        ),
+        (
+            "ftrl_fobos",
+            FTRLPredictorPortfolio(
+                reg_func="FOBOS",
+                loss="huber",
+                alpha=0.1,
+                beta=1.0,
+                l1=0.005,
+                l2=0.5,
+                huber_delta=0.05,
+                allocation="softmax",
+                temperature=10.0,
+                name="ftrl_fobos",
+            ),
+        ),
+        (
+            "risk_managed_eg",
+            RiskManagedPortfolio(
+                ExponentiatedGradientPortfolio(eta=0.5, name="eg_inner"),
+                max_weight=0.35,
+                target_annual_vol=0.15,
+                max_drawdown=0.15,
+                drawdown_scale=0.25,
+                name="risk_managed_eg",
+            ),
+        ),
+        (
+            "risk_managed_ftrl_entropic",
+            RiskManagedPortfolio(
+                SimplexFTRLPortfolio(regularizer="entropic", eta=0.5, name="ftrl_entropic_inner"),
+                max_weight=0.35,
+                target_annual_vol=0.15,
+                max_drawdown=0.15,
+                drawdown_scale=0.25,
+                name="risk_managed_ftrl_entropic",
+            ),
+        ),
+        (
+            "epsilon_greedy_0.1",
+            EpsilonGreedyPortfolio(
+                epsilon=0.1,
+                seed=seed,
+                initial_exploration=True,
+                name="epsilon_greedy_0.1",
+            ),
+        ),
+    ]
+
+
+def _csv_filename_for(dataset_name: str, strategy_key: str) -> str:
+    if strategy_key == "ftl":
+        return f"ftl_{dataset_name}_stocks.csv"
+    if strategy_key == "ftrl_opg":
+        return f"ftrl_{dataset_name}_stocks_opg.csv"
+    if strategy_key == "ftrl_rda":
+        return f"ftrl_{dataset_name}_stocks_rda.csv"
+    return f"{strategy_key}_{dataset_name}_stocks.csv"
+
+
+def run_dataset_benchmark(
+    dataset_name: str,
+    *,
+    cost_bps: float = 0.0,
+    mc_trials: int = 500,
+    seed: int = 42,
+    data_dir: Path | str | None = None,
+    output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
+    max_entries: int | None = None,
+    write_outputs: bool = True,
+) -> DatasetBenchmarkReport:
+    """Run all canonical strategies and baselines on a calendar-aligned dataset."""
+    if dataset_name not in DATASETS:
+        raise ValueError(
+            f"Unknown dataset {dataset_name!r}; expected one of {sorted(DATASETS.keys())}."
+        )
+
+    tickers, default_entries = DATASETS[dataset_name]
+    effective_entries = max_entries if max_entries is not None else default_entries
+    dataset = AlignedStockDataset.from_tickers(
+        tickers,
+        max_entries=effective_entries,
+        data_dir=data_dir or DEFAULT_DATA_DIR,
+        auto_fetch=False,
+    )
+
+    mc_returns = simulate_random_choice_baseline(
+        dataset.return_matrix,
+        n_trials=mc_trials,
+        cost_bps=cost_bps,
+        seed=seed,
+    )
+    sorted_mc = sorted(mc_returns)
+    mid = len(sorted_mc) // 2
+    mc_median = (
+        sorted_mc[mid]
+        if len(sorted_mc) % 2 == 1
+        else 0.5 * (sorted_mc[mid - 1] + sorted_mc[mid])
+    )
+    mc_mean = sum(mc_returns) / float(len(mc_returns))
+
+    strategies = build_default_strategies(seed=seed)
+    results_by_key: dict[str, BacktestResult] = {}
+    for key, strategy in strategies:
+        results_by_key[key] = run_portfolio_backtest(strategy, dataset, cost_bps=cost_bps)
+
+    ew_result = results_by_key["equal_weight"]
+    metrics_list: list[PortfolioMetrics] = []
+    written_files: list[str] = []
+    out_path = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
+
+    for key, _ in strategies:
+        res = results_by_key[key]
+        metrics = compute_portfolio_metrics(
+            res,
+            dataset=dataset,
+            equal_weight_result=ew_result,
+            mc_random_cum_returns=mc_returns,
+        )
+        metrics_list.append(metrics)
+        if write_outputs and key != "epsilon_greedy_0.1":
+            csv_path = write_backtest_csv(
+                out_path / _csv_filename_for(dataset_name, key),
+                res,
+            )
+            written_files.append(csv_path.name)
+
+    # Epsilon-greedy multi-epsilon sweep CSV
+    sweep_results: list[tuple[float, BacktestResult]] = []
+    for offset, eps in enumerate(EPSILON_SWEEP_VALUES):
+        eg_strategy = EpsilonGreedyPortfolio(
+            epsilon=eps,
+            seed=seed + offset,
+            initial_exploration=True,
+            name=f"epsilon_greedy_{eps:g}",
+        )
+        eg_res = run_portfolio_backtest(eg_strategy, dataset, cost_bps=cost_bps)
+        sweep_results.append((eps, eg_res))
+
+    if write_outputs:
+        sweep_path = write_epsilon_sweep_csv(
+            out_path / f"epsilon_greedy_{dataset_name}_stocks.csv",
+            sweep_results,
+        )
+        written_files.append(sweep_path.name)
+
+    return DatasetBenchmarkReport(
+        dataset_name=dataset_name,
+        tickers=dataset.tickers,
+        start_date=dataset.start_date,
+        end_date=dataset.end_date,
+        n_periods=dataset.n_periods,
+        cost_bps=cost_bps,
+        mc_trials=mc_trials,
+        mc_median_return=mc_median,
+        mc_mean_return=mc_mean,
+        anomaly_count=len(dataset.anomalies),
+        metrics=tuple(metrics_list),
+        written_files=tuple(written_files),
+    )
+
+
+def run_benchmark_suite(
+    dataset_names: Sequence[str] | None = None,
+    *,
+    cost_bps: float = 0.0,
+    mc_trials: int = 500,
+    seed: int = 42,
+    data_dir: Path | str | None = None,
+    output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
+    max_entries: int | None = None,
+    write_outputs: bool = True,
+) -> dict[str, Any]:
+    """Run benchmarks over selected datasets and optionally persist ``summary_report.json``."""
+    names = list(dataset_names) if dataset_names is not None else list(DATASETS.keys())
+    reports = [
+        run_dataset_benchmark(
+            name,
+            cost_bps=cost_bps,
+            mc_trials=mc_trials,
+            seed=seed,
+            data_dir=data_dir,
+            output_dir=output_dir,
+            max_entries=max_entries,
+            write_outputs=write_outputs,
+        )
+        for name in names
+    ]
+
+    summary: dict[str, Any] = {
+        "cost_bps": cost_bps,
+        "mc_trials": mc_trials,
+        "seed": seed,
+        "datasets": {report.dataset_name: report.to_dict() for report in reports},
+    }
+
+    if write_outputs:
+        out_path = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
+        write_summary_json(out_path / "summary_report.json", summary)
+
+    return summary
+
+
+if __name__ == "__main__":
+    run_benchmark_suite()
