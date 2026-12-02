@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ML Portfolio Risk Manager — Interactive Backtest Explorer</title>
+    <meta
+      name="description"
+      content="Interactive strictly causal backtest explorer comparing FTL, Cover BCRP, Exponentiated Gradient, Simplex FTRL, FTRL-Proximal/RDA/Xiao-RDA/FOBOS, Epsilon-Greedy, and risk-managed overlays across three market regimes."
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310141c'/%3E%3Cpath d='M6 22L12 16L17 19L26 9' stroke='%237ab3ff' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app-root" class="app-shell">
+      <header class="site-header standalone-only">
+        <div class="header-copy">
+          <p class="eyebrow">
+            <span>Online Convex Optimization</span>
+            <span class="eyebrow-sep" aria-hidden="true">/</span>
+            <span>Strictly Causal Backtests</span>
+          </p>
+          <h1 class="page-title">ML Portfolio Risk Manager</h1>
+          <p class="page-subtitle">
+            Compare 13 zero-lookahead portfolio allocation strategies across bull,
+            bear-dispersion, and 15-stock aligned trading universes with 10 bps
+            one-way transaction costs and 500 Monte Carlo random-choice trials.
+          </p>
+        </div>
+
+        <div class="header-actions">
+          <button
+            type="button"
+            id="theme-toggle"
+            class="icon-button"
+            aria-label="Toggle light and dark theme"
+          >
+            <span id="theme-toggle-label">Light Mode</span>
+          </button>
+          <a
+            id="github-repo-link"
+            href="https://github.com/jsontm/ml_portfolio_risk_manager"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="repo-button"
+          >
+            <span>View on GitHub</span>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4.5 11.5L11.5 4.5M11.5 4.5H5.75M11.5 4.5V10.25"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </a>
+        </div>
+      </header>
+
+      <main class="explorer-panel" aria-label="Interactive backtest explorer">
+        <!-- Top control bar: Dataset + View Switcher -->
+        <div class="toolbar">
+          <div class="control-group" role="tablist" aria-label="Market universe">
+            <button
+              type="button"
+              role="tab"
+              id="ds-tab-increasing"
+              class="seg-btn"
+              data-dataset="increasing"
+              aria-selected="true"
+            >
+              Bull / Tech (5)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="ds-tab-mixed"
+              class="seg-btn"
+              data-dataset="mixed"
+              aria-selected="false"
+            >
+              Mixed / Bear (5)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="ds-tab-big"
+              class="seg-btn"
+              data-dataset="big"
+              aria-selected="false"
+            >
+              Multi-Regime (15)
+            </button>
+          </div>
+
+          <div class="control-group" role="tablist" aria-label="Chart view">
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-returns"
+              class="seg-btn"
+              data-view="returns"
+              aria-selected="true"
+            >
+              Cumulative Return
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-drawdown"
+              class="seg-btn"
+              data-view="drawdown"
+              aria-selected="false"
+            >
+              Drawdown
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-frontier"
+              class="seg-btn"
+              data-view="frontier"
+              aria-selected="false"
+            >
+              Risk-Return
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-table"
+              class="seg-btn"
+              data-view="table"
+              aria-selected="false"
+            >
+              Metrics &amp; Costs
+            </button>
+          </div>
+        </div>
+
+        <!-- Dataset context strip -->
+        <div class="dataset-meta">
+          <div class="dataset-meta-main">
+            <span id="dataset-window" class="mono-meta">Loading...</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span id="dataset-tickers" class="ticker-summary"></span>
+          </div>
+          <div class="dataset-meta-actions">
+            <button
+              type="button"
+              id="reset-zoom-btn"
+              class="subtle-btn hidden"
+            >
+              Reset Zoom
+            </button>
+            <span id="interaction-hint" class="hint-text">
+              Drag on chart to zoom · Double-click to reset
+            </span>
+          </div>
+        </div>
+
+        <!-- KPI strip -->
+        <section class="kpi-strip" aria-label="Universe summary metrics">
+          <div class="kpi-cell">
+            <span class="kpi-label">Top Net Return</span>
+            <strong id="kpi-best-return" class="kpi-value">--</strong>
+            <span id="kpi-best-return-sub" class="kpi-sub">--</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Top Net Sharpe</span>
+            <strong id="kpi-best-sharpe" class="kpi-value">--</strong>
+            <span id="kpi-best-sharpe-sub" class="kpi-sub">--</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Risk-Overlay MaxDD</span>
+            <strong id="kpi-risk-dd" class="kpi-value">--</strong>
+            <span id="kpi-risk-dd-sub" class="kpi-sub">--</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">MC Random Median</span>
+            <strong id="kpi-mc-median" class="kpi-value">--</strong>
+            <span id="kpi-mc-median-sub" class="kpi-sub">500 trials · 10 bps</span>
+          </div>
+        </section>
+
+        <!-- Strategy preset + toggle bar (hidden only in table view) -->
+        <section id="strategy-controls" class="strategy-controls" aria-label="Strategy filters">
+          <div class="preset-row">
+            <span class="preset-label">Presets:</span>
+            <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
+            <button type="button" class="preset-btn" data-preset="all">All 13</button>
+            <button type="button" class="preset-btn" data-preset="risk">Risk Overlay</button>
+            <button type="button" class="preset-btn" data-preset="oco">OCO vs Baseline</button>
+            <button type="button" class="preset-btn" data-preset="ftrl">FTRL Variants</button>
+          </div>
+          <div id="strategy-chips" class="chip-grid" role="group" aria-label="Toggle strategies"></div>
+        </section>
+
+        <!-- Interactive chart canvas stage -->
+        <section id="chart-stage" class="chart-stage" aria-label="Interactive performance chart">
+          <canvas id="main-chart" class="chart-canvas"></canvas>
+          <div id="chart-tooltip" class="chart-tooltip hidden" role="status" aria-live="polite"></div>
+          <div id="chart-loading" class="chart-loading">Loading backtest data...</div>
+        </section>
+
+        <!-- Sortable Metrics & Costs Table view -->
+        <section id="table-stage" class="table-stage hidden" aria-label="Strategy metrics table">
+          <div class="table-scroll">
+            <table class="metrics-table">
+              <thead>
+                <tr>
+                  <th data-sort="label">Strategy</th>
+                  <th data-sort="family">Family</th>
+                  <th data-sort="cumulative_return" class="num">Net Return</th>
+                  <th data-sort="cagr" class="num">CAGR</th>
+                  <th data-sort="annualized_volatility" class="num">Vol</th>
+                  <th data-sort="sharpe_ratio" class="num">Sharpe</th>
+                  <th data-sort="max_drawdown" class="num">MaxDD</th>
+                  <th data-sort="mean_daily_turnover" class="num">Turn/d</th>
+                  <th data-sort="total_cost_drag" class="num">Cost Drag</th>
+                  <th data-sort="paired_p_value_vs_ew" class="num">p(EW)</th>
+                  <th data-sort="mc_random_p_value" class="num">p(MC)</th>
+                </tr>
+              </thead>
+              <tbody id="metrics-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Clean attribution footer -->
+        <footer class="panel-footer">
+          <span class="footer-note">
+            Zero-lookahead daily simulation · Exact trading-calendar intersection · Pure Python 3.10+ stdlib engine
+          </span>
+          <a
+            href="https://github.com/jsontm/ml_portfolio_risk_manager"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="footer-repo-link"
+          >
+            <span>jsontm/ml_portfolio_risk_manager</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4.5 11.5L11.5 4.5M11.5 4.5H5.75M11.5 4.5V10.25"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </a>
+        </footer>
+      </main>
+    </div>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
