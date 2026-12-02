@@ -17,9 +17,14 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+viz = [
+    "matplotlib>=3.8",
+]
 
 [project.scripts]
 portfolio-risk-manager = "src.cli:main"
+portfolio-risk-plots = "src.reporting.plot_benchmarks:main"
+portfolio-risk-export-web = "src.reporting.export_web_data:main"
 
 [tool.setuptools.packages.find]
 include = ["src*"]
@@ -39,7 +44,7 @@ pretty = true
 mypy_path = "."
 
 [[tool.mypy.overrides]]
-module = ["pytest", "pytest.*"]
+module = ["matplotlib", "matplotlib.*", "pytest", "pytest.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

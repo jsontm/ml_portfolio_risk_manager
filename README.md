@@ -2,6 +2,24 @@
 
 A zero-dependency (Python 3.10+ stdlib only) Online Convex Optimization (OCO) and multi-armed bandit portfolio allocation framework with strictly causal backtesting, transaction-cost accounting, institutional risk overlays, and statistical significance testing.
 
+**[Launch Interactive Backtest Explorer →](https://jsontm.github.io/ml_portfolio_risk_manager/)**
+
+## Performance Benchmarks (10 bps One-Way Cost, Strictly Causal)
+
+All backtests below enforce strict zero-lookahead causality (weights for day $t$ are emitted strictly prior to observing day $t$ returns), intersect exact trading calendars across every ticker, apply 10 bps proportional one-way turnover costs against drifted weights, and compare against both an Equal-Weight (`1/N`) portfolio and 500 cost-adjusted Monte Carlo random-choice trials.
+
+### Cumulative Net Return Across Market Regimes
+![Cumulative Net Return Comparison Across Market Regimes](docs/images/cumulative_returns_comparison.png)
+
+### Underwater Drawdown Curves & Risk-Overlay Protection
+![Underwater Drawdown Curves and Risk Overlay Protection](docs/images/drawdown_and_risk_controls.png)
+
+### Risk-Return Frontier (All 13 Strategies)
+![Risk-Return Frontier Across All 13 Strategies](docs/images/risk_return_frontier.png)
+
+### Sharpe Ratios, Transaction-Cost Drag & Exploration Sensitivity
+![Sharpe Ratios, Transaction-Cost Drag, and Exploration Sensitivity](docs/images/metrics_and_turnover_breakdown.png)
+
 ## Implemented Algorithms
 
 ### Online Linear Learners (`src/model/follow_the_regularized_leader.py`)
@@ -41,7 +59,7 @@ To download new tickers from Alpha Vantage:
    ```
    Or copy `src/config/API_KEY.json.example` to `src/config/API_KEY.json` (git-ignored) and set `"API_KEY"`. Placeholder keys are rejected automatically.
 
-## CLI Usage
+## CLI Usage & Regenerating Charts
 
 Run all calendar-aligned benchmark datasets with 10 bps one-way transaction costs and 500 Monte Carlo random-choice trials:
 
@@ -55,7 +73,19 @@ Print machine-readable JSON output without modifying files on disk:
 python3 -m src.cli --dataset increasing --cost-bps 10 --mc-trials 500 --no-write --json
 ```
 
-Generated reports (headed CSV traces and `summary_report.json`) are written to `src/data/output/` (or `--output-dir`).
+Regenerate the static Matplotlib PNG charts in `docs/images/` (requires optional `matplotlib` via `pip install '.[viz]'`):
+
+```bash
+python3 -m src.reporting.plot_benchmarks --input-dir src/data/output --output-dir docs/images
+```
+
+Regenerate the compact JSON data bundle powering the interactive web explorer (`web/data/backtest_explorer.json`, zero external dependencies):
+
+```bash
+python3 -m src.reporting.export_web_data
+```
+
+To preview the interactive web explorer locally, serve `web/` with Python's built-in HTTP server (`python3 -m http.server -d web 8080`). It also supports `?embed=1&theme=dark|light` for iframe embedding (with `postMessage` auto-resize and live theme synchronization).
 
 ## Evaluation Metrics & Significance Tests (`src/reporting/metrics.py`)
 
