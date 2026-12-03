@@ -6,7 +6,7 @@
     <title>ML Portfolio Risk Manager — Interactive Backtest Explorer</title>
     <meta
       name="description"
-      content="Interactive strictly causal backtest explorer comparing FTL, Cover BCRP, Exponentiated Gradient, Simplex FTRL, FTRL-Proximal/RDA/Xiao-RDA/FOBOS, Epsilon-Greedy, and risk-managed overlays across three market regimes."
+      content="Interactive strictly causal backtest explorer comparing 20 classical & post-2019 Online Portfolio Selection, conformal tail-risk (DtACI), turnover-regularized, bandit (Tsallis-INF), and scale-free AdaHedge strategies across multiple transaction-cost regimes."
     />
     <link
       rel="icon"
@@ -25,15 +25,16 @@
       <header class="site-header standalone-only">
         <div class="header-copy">
           <p class="eyebrow">
-            <span>Online Convex Optimization</span>
+            <span>Online Portfolio Selection</span>
             <span class="eyebrow-sep" aria-hidden="true">/</span>
-            <span>Strictly Causal Backtests</span>
+            <span>Conformal Risk &amp; Strictly Causal Backtests</span>
           </p>
           <h1 class="page-title">ML Portfolio Risk Manager</h1>
           <p class="page-subtitle">
-            Compare 13 zero-lookahead portfolio allocation strategies across bull,
-            bear-dispersion, and 15-stock aligned trading universes with 10 bps
-            one-way transaction costs and 500 Monte Carlo random-choice trials.
+            Compare 20 zero-lookahead strategies—spanning classical OCO, Optimistic
+            Log-Barrier FTRL (2023), Soft-Bayes, Damped ONS, Tsallis-INF, L1-KL turnover
+            regularization, DtACI conformal tail-risk control, and scale-free AdaHedge—across
+            four transaction-cost regimes with Newey-West HAC, Deflated Sharpe, and FDR tests.
           </p>
         </div>
 
@@ -68,39 +69,25 @@
       </header>
 
       <main class="explorer-panel" aria-label="Interactive backtest explorer">
-        <!-- Top control bar: Dataset + View Switcher -->
+        <!-- Top control bar: Dataset Tabs + Cost BPS Switcher + View Switcher -->
         <div class="toolbar">
-          <div class="control-group" role="tablist" aria-label="Market universe">
-            <button
-              type="button"
-              role="tab"
-              id="ds-tab-increasing"
-              class="seg-btn"
-              data-dataset="increasing"
-              aria-selected="true"
-            >
-              Bull / Tech (5)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="ds-tab-mixed"
-              class="seg-btn"
-              data-dataset="mixed"
-              aria-selected="false"
-            >
-              Mixed / Bear (5)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="ds-tab-big"
-              class="seg-btn"
-              data-dataset="big"
-              aria-selected="false"
-            >
-              Multi-Regime (15)
-            </button>
+          <div class="toolbar-left">
+            <div
+              id="dataset-tabs"
+              class="control-group"
+              role="tablist"
+              aria-label="Market universe"
+            ></div>
+
+            <div class="bps-group" aria-label="Transaction cost regime">
+              <span class="bps-label">Cost:</span>
+              <div
+                id="bps-controls"
+                class="control-group control-group-compact"
+                role="radiogroup"
+                aria-label="One-way transaction cost in basis points"
+              ></div>
+            </div>
           </div>
 
           <div class="control-group" role="tablist" aria-label="Chart view">
@@ -112,7 +99,7 @@
               data-view="returns"
               aria-selected="true"
             >
-              Cumulative Return
+              Return
             </button>
             <button
               type="button"
@@ -123,6 +110,26 @@
               aria-selected="false"
             >
               Drawdown
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-rolling"
+              class="seg-btn"
+              data-view="rolling_sharpe"
+              aria-selected="false"
+            >
+              63d Sharpe
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-weights"
+              class="seg-btn"
+              data-view="weights"
+              aria-selected="false"
+            >
+              Allocation
             </button>
             <button
               type="button"
@@ -142,12 +149,12 @@
               data-view="table"
               aria-selected="false"
             >
-              Metrics &amp; Costs
+              Metrics
             </button>
           </div>
         </div>
 
-        <!-- Dataset context strip -->
+        <!-- Dataset context + Regime Zoom Presets strip -->
         <div class="dataset-meta">
           <div class="dataset-meta-main">
             <span id="dataset-window" class="mono-meta">Loading...</span>
@@ -155,6 +162,7 @@
             <span id="dataset-tickers" class="ticker-summary"></span>
           </div>
           <div class="dataset-meta-actions">
+            <div id="regime-presets" class="regime-presets" role="group" aria-label="Regime zoom presets"></div>
             <button
               type="button"
               id="reset-zoom-btn"
@@ -163,7 +171,7 @@
               Reset Zoom
             </button>
             <span id="interaction-hint" class="hint-text">
-              Drag on chart to zoom · Double-click to reset
+              Drag to zoom · Double-click to reset
             </span>
           </div>
         </div>
@@ -181,28 +189,39 @@
             <span id="kpi-best-sharpe-sub" class="kpi-sub">--</span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">Risk-Overlay MaxDD</span>
+            <span class="kpi-label">Conformal Risk MaxDD</span>
             <strong id="kpi-risk-dd" class="kpi-value">--</strong>
             <span id="kpi-risk-dd-sub" class="kpi-sub">--</span>
           </div>
           <div class="kpi-cell">
             <span class="kpi-label">MC Random Median</span>
             <strong id="kpi-mc-median" class="kpi-value">--</strong>
-            <span id="kpi-mc-median-sub" class="kpi-sub">500 trials · 10 bps</span>
+            <span id="kpi-mc-median-sub" class="kpi-sub">--</span>
           </div>
         </section>
 
-        <!-- Strategy preset + toggle bar (hidden only in table view) -->
+        <!-- Strategy preset + toggle bar (shown on multi-strategy chart views) -->
         <section id="strategy-controls" class="strategy-controls" aria-label="Strategy filters">
           <div class="preset-row">
             <span class="preset-label">Presets:</span>
-            <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
-            <button type="button" class="preset-btn" data-preset="all">All 13</button>
-            <button type="button" class="preset-btn" data-preset="risk">Risk Overlay</button>
-            <button type="button" class="preset-btn" data-preset="oco">OCO vs Baseline</button>
-            <button type="button" class="preset-btn" data-preset="ftrl">FTRL Variants</button>
+            <button type="button" class="preset-btn" data-preset="featured">Featured (7)</button>
+            <button type="button" class="preset-btn" data-preset="modern_ops">Modern OPS</button>
+            <button type="button" class="preset-btn" data-preset="risk">Risk Controls</button>
+            <button type="button" class="preset-btn" data-preset="friction">Friction-Aware</button>
+            <button type="button" class="preset-btn" data-preset="bandits">Bandits</button>
+            <button type="button" class="preset-btn" data-preset="all">All 20</button>
           </div>
           <div id="strategy-chips" class="chip-grid" role="group" aria-label="Toggle strategies"></div>
+        </section>
+
+        <!-- Single-strategy selector bar (shown only in Allocation stacked view) -->
+        <section id="allocation-controls" class="allocation-controls hidden" aria-label="Allocation strategy selector">
+          <div class="allocation-bar">
+            <label for="allocation-select" class="preset-label">Inspect Strategy:</label>
+            <select id="allocation-select" class="alloc-select"></select>
+            <span id="allocation-meta" class="mono-meta">Weekly Top-6 + Other + Cash (10 bps)</span>
+          </div>
+          <div id="allocation-legend" class="alloc-legend" aria-label="Asset allocation legend"></div>
         </section>
 
         <!-- Interactive chart canvas stage -->
@@ -220,14 +239,16 @@
                 <tr>
                   <th data-sort="label">Strategy</th>
                   <th data-sort="family">Family</th>
-                  <th data-sort="cumulative_return" class="num">Net Return</th>
+                  <th data-sort="cumulative_return" class="num">Net Ret</th>
                   <th data-sort="cagr" class="num">CAGR</th>
                   <th data-sort="annualized_volatility" class="num">Vol</th>
                   <th data-sort="sharpe_ratio" class="num">Sharpe</th>
+                  <th data-sort="deflated_sharpe_ratio" class="num" title="Deflated Sharpe Ratio (Bailey &amp; Lopez de Prado 2014, N_eff-adjusted)">DSR</th>
                   <th data-sort="max_drawdown" class="num">MaxDD</th>
                   <th data-sort="mean_daily_turnover" class="num">Turn/d</th>
-                  <th data-sort="total_cost_drag" class="num">Cost Drag</th>
-                  <th data-sort="paired_p_value_vs_ew" class="num">p(EW)</th>
+                  <th data-sort="total_cost_drag" class="num">Drag</th>
+                  <th data-sort="newey_west_p_value_vs_ew" class="num" title="Two-sided Newey-West HAC paired t-test p-value vs Equal-Weight">pHAC</th>
+                  <th data-sort="bh_q_value_vs_ew" class="num" title="Benjamini-Hochberg FDR-adjusted q-value vs Equal-Weight">qBH</th>
                   <th data-sort="mc_random_p_value" class="num">p(MC)</th>
                 </tr>
               </thead>
@@ -239,7 +260,7 @@
         <!-- Clean attribution footer -->
         <footer class="panel-footer">
           <span class="footer-note">
-            Zero-lookahead daily simulation · Exact trading-calendar intersection · Pure Python 3.10+ stdlib engine
+            Zero-lookahead daily simulation · Honest multi-bps sweeps · Pure Python 3.10+ stdlib engine
           </span>
           <a
             href="https://github.com/jsontm/ml_portfolio_risk_manager"

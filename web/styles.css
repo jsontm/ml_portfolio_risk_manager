@@ -249,18 +249,43 @@ body.is-embed .explorer-panel {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.65rem 1rem;
+  gap: 0.55rem 0.85rem;
+}
+
+.toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.bps-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.bps-label {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-muted);
 }
 
 .control-group {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.22rem;
+  gap: 0.22rem;
+  padding: 0.2rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--surface-2);
+}
+
+.control-group-compact .seg-btn {
+  padding: 0.28rem 0.52rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
 }
 
 .seg-btn {
@@ -268,9 +293,10 @@ body.is-embed .explorer-panel {
   background: transparent;
   color: var(--text-secondary);
   border-radius: 4px;
-  padding: 0.34rem 0.72rem;
-  font-size: 0.8rem;
+  padding: 0.32rem 0.62rem;
+  font-size: 0.78rem;
   font-weight: 500;
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease,
     border-color 140ms ease;
 }
@@ -279,7 +305,8 @@ body.is-embed .explorer-panel {
   color: var(--text-primary);
 }
 
-.seg-btn[aria-selected="true"] {
+.seg-btn[aria-selected="true"],
+.seg-btn[aria-checked="true"] {
   background: var(--surface-1);
   border-color: var(--border-strong);
   color: var(--text-primary);
@@ -293,7 +320,7 @@ body.is-embed .explorer-panel {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem 1rem;
+  gap: 0.45rem 0.9rem;
   font-size: 0.78rem;
   color: var(--text-muted);
 }
@@ -302,11 +329,12 @@ body.is-embed .explorer-panel {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.42rem;
 }
 
 .mono-meta {
   font-family: var(--font-mono);
+  font-size: 0.74rem;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -323,13 +351,45 @@ body.is-embed .explorer-panel {
 
 .dataset-meta-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.65rem;
+  gap: 0.5rem;
+}
+
+.regime-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.regime-btn {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 0.14rem 0.46rem;
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  transition: border-color 140ms ease, color 140ms ease,
+    background-color 140ms ease;
+}
+
+.regime-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.regime-btn.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .hint-text {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   color: var(--text-muted);
 }
 
@@ -338,15 +398,56 @@ body.is-embed .explorer-panel {
   background: var(--accent-soft);
   color: var(--accent);
   border-radius: 4px;
-  padding: 0.2rem 0.55rem;
+  padding: 0.18rem 0.52rem;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   font-weight: 600;
 }
 
 .subtle-btn:hover {
   background: var(--accent);
   color: var(--accent-contrast);
+}
+
+/* Single-strategy allocation controls */
+.allocation-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.allocation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.alloc-select {
+  background: var(--surface-2);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.28rem 0.6rem;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.alloc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.7rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.alloc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
 }
 
 /* KPI Strip */
