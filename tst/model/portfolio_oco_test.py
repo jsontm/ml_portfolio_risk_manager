@@ -236,3 +236,84 @@ def test_risk_managed_portfolio_cap_vol_targeting_and_drawdown_brake() -> None:
     assert dd_managed.current_drawdown == pytest.approx(0.20, abs=1e-12)
     w_braked = dd_managed.select_weights()
     assert sum(w_braked) == pytest.approx(0.25, abs=1e-12)
+
+
+def test_risk_managed_portfolio_unscaled_vol_prevents_closed_loop_collapse() -> None:
+    """Deleveraging must not shrink realized_annual_vol when vol_on_unscaled=True."""
+    unscaled = RiskManagedPortfolio(
+        EqualWeightPortfolio(),
+        max_weight=None,
+        target_annual_vol=0.10,
+        vol_window=10,
+        min_vol_observations=4,
+        max_drawdown=0.15,
+        drawdown_scale=0.25,
+        recovery_drawdown=0.05,
+        vol_on_unscaled=True,
+    )
+    scaled_legacy = RiskManagedPortfolio(
+        EqualWeightPortfolio(),
+        max_weight=None,
+        target_annual_vol=0.10,
+        vol_window=10,
+        min_vol_observations=4,
+        max_drawdown=0.15,
+        drawdown_scale=0.25,
+        recovery_drawdown=0.05,
+        vol_on_unscaled=False,
+    )
+    unscaled.reset(2)
+    scaled_legacy.reset(2)
+
+    # Trigger brake on day 0, then oscillate +-3% daily (~48% annualized risky vol).
+    _ = unscaled.select_weights()
+    _ = scaled_legacy.select_weights()
+    unscaled.update([-0.20, -0.20])
+    scaled_legacy.update([-0.20, -0.20])
+    assert unscaled.brake_active
+    assert scaled_legacy.brake_active
+
+    for t in range(12):
+        _ = unscaled.select_weights()
+        _ = scaled_legacy.select_weights()
+        r = 0.03 if t % 2 == 0 else -0.03
+        unscaled.update([r, r])
+        scaled_legacy.update([r, r])
+
+    assert unscaled.realized_annual_vol is not None
+    assert scaled_legacy.realized_annual_vol is not None
+    # Unscaled vol tracks true +-3% risky basket (~48-50%), while legacy scaled vol collapses.
+    assert unscaled.realized_annual_vol > 0.40
+    assert scaled_legacy.realized_annual_vol < 0.15
+    # With vol_on_unscaled=True, exposure stays disciplined rather than snapping back up.
+    assert sum(unscaled.select_weights()) < sum(scaled_legacy.select_weights())
+
+
+def test_risk_managed_portfolio_hysteresis_and_net_cost_sync() -> None:
+    """Hysteresis prevents chattering around max_drawdown and cost_bps_hint tracks net wealth."""
+    rm = RiskManagedPortfolio(
+        EqualWeightPortfolio(),
+        max_weight=None,
+        target_annual_vol=None,
+        max_drawdown=0.10,
+        drawdown_scale=0.25,
+        recovery_drawdown=0.04,
+        cost_bps_hint=50.0,
+    )
+    rm.reset(2)
+    _ = rm.select_weights()
+    rm.update([-0.12, -0.12])  # Drawdown 12% >= 10% -> brake on
+    assert rm.brake_active
+
+    # Small rebound leaves drawdown at ~10.8% (> 4% recovery_drawdown) -> stays braked.
+    w_low = rm.select_weights()
+    assert sum(w_low) == pytest.approx(0.25, abs=1e-12)
+    rm.update([0.05, 0.05])
+    assert rm.brake_active
+
+    # Verify cost_bps_hint deducts turnover cost on the 75% cash shift (0.75 * 50bps = 37.5bps).
+    # Without cost: wealth = 0.88 * (1 + 0.25 * 0.05) = 0.891.
+    # With 50 bps on 0.75 turnover: 0.88 * (1 + 0.0125) * (1 - 0.75 * 0.005) = 0.88765875.
+    expected_dd = 1.0 - (0.88 * 1.0125 * (1.0 - 0.75 * 0.005))
+    assert rm.current_drawdown == pytest.approx(expected_dd, rel=1e-9)
+

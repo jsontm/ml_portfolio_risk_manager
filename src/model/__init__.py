@@ -1,7 +1,20 @@
-"""Online learning models and portfolio allocation strategies."""
+"""Online learning models, modern OPS strategies, and composable overlays."""
 
 from src.model.epsilon_greedy import EpsilonGreedy, StockHistoryArm
 from src.model.follow_the_regularized_leader import FollowTheRegularizedLeader
+from src.model.modern_ops import (
+    AdaHedgeMetaPortfolio,
+    DampedOnlineNewtonPortfolio,
+    LogBarrierFTRLPortfolio,
+    SoftBayesPortfolio,
+    TsallisINFPortfolio,
+)
+from src.model.overlays import (
+    AdaptiveConformalRiskPortfolio,
+    TurnoverRegularizedPortfolio,
+    project_l1_euclidean_no_trade,
+    project_l1_kl_no_trade,
+)
 from src.model.portfolio_oco import (
     EpsilonGreedyPortfolio,
     EqualWeightPortfolio,
@@ -18,6 +31,9 @@ from src.model.portfolio_oco import (
 )
 
 __all__ = [
+    "AdaHedgeMetaPortfolio",
+    "AdaptiveConformalRiskPortfolio",
+    "DampedOnlineNewtonPortfolio",
     "EpsilonGreedy",
     "EpsilonGreedyPortfolio",
     "EqualWeightPortfolio",
@@ -25,12 +41,18 @@ __all__ = [
     "FTRLPredictorPortfolio",
     "FollowTheLeaderPortfolio",
     "FollowTheRegularizedLeader",
+    "LogBarrierFTRLPortfolio",
     "OnlineFeatureExtractor",
     "PortfolioStrategy",
     "RiskManagedPortfolio",
     "SimplexFTRLPortfolio",
+    "SoftBayesPortfolio",
     "StockHistoryArm",
+    "TsallisINFPortfolio",
+    "TurnoverRegularizedPortfolio",
     "project_capped_entropic_simplex",
     "project_capped_simplex",
+    "project_l1_euclidean_no_trade",
+    "project_l1_kl_no_trade",
     "project_simplex",
 ]

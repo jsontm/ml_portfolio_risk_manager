@@ -1,8 +1,12 @@
-"""Export compact JSON datasets powering the interactive web backtest explorer.
+"""Export compact chunked JSON datasets powering the interactive web backtest explorer.
 
-Uses Python stdlib only (zero external dependencies). Reads the headed CSV traces
-and ``summary_report.json`` produced by ``python3 -m src.cli`` and writes a
-compact, portable ``web/data/backtest_explorer.json`` bundle.
+Uses Python stdlib only (zero external dependencies). Supports two modes:
+  1. **Chunked v2 bundle** (default, ``schema_version: 2``): writes ``manifest.json``,
+     lazy-loaded per-dataset ``ds_<id>.json`` files across multiple honest backend
+     transaction-cost presets (default ``0, 10, 25, 50 bps``), and on-demand weekly-quantized
+     ``weights_<id>.json`` allocation timelines (Top-6 assets + Other + Cash).
+  2. **Legacy single-file JSON** (``--output <file>``, ``schema_version: 1``): reads
+     pre-generated CSVs and ``summary_report.json`` for backward-compatible tooling.
 """
 
 from __future__ import annotations
@@ -13,30 +17,110 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from src.data.api_calls import REPO_ROOT
-from src.reporting.main_report import DEFAULT_OUTPUT_DIR
+from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
+from src.data.json_functions import AlignedStockDataset
+from src.model.portfolio_oco import EpsilonGreedyPortfolio
+from src.reporting.main_report import (
+    DATASETS,
+    DEFAULT_OUTPUT_DIR,
+    EPSILON_SWEEP_VALUES,
+    build_default_strategies,
+)
+from src.reporting.metrics import (
+    BacktestResult,
+    PortfolioMetrics,
+    apply_multiple_testing_adjustments,
+    compute_portfolio_metrics,
+    run_portfolio_backtest,
+    simulate_random_choice_baseline,
+)
 
-DEFAULT_WEB_DATA_PATH: Path = REPO_ROOT / "web" / "data" / "backtest_explorer.json"
+DEFAULT_WEB_DATA_DIR: Path = REPO_ROOT / "web" / "data"
+DEFAULT_WEB_DATA_PATH: Path = DEFAULT_WEB_DATA_DIR / "backtest_explorer.json"
+DEFAULT_BPS_PRESETS: tuple[float, ...] = (0.0, 10.0, 25.0, 50.0)
 
-DATASET_METADATA: dict[str, dict[str, str]] = {
+DATASET_METADATA: dict[str, dict[str, Any]] = {
     "increasing": {
         "short_label": "Bull / Tech (5)",
         "title": "Bull / Large-Cap Tech",
         "subtitle": "5 mega-cap tech equities across a sustained 4-year bull cycle",
+        "regime_presets": [
+            {"id": "full", "label": "Full", "start": None, "end": None},
+            {
+                "id": "2015_2016",
+                "label": "2015-16 Chop",
+                "start": "2015-05-01",
+                "end": "2016-06-30",
+            },
+            {
+                "id": "2017_bull",
+                "label": "2017-18 Rally",
+                "start": "2017-01-03",
+                "end": "2018-09-28",
+            },
+            {
+                "id": "q4_2018",
+                "label": "Q4 2018 Selloff",
+                "start": "2018-09-20",
+                "end": "2019-04-18",
+            },
+        ],
     },
     "mixed": {
         "short_label": "Mixed / Bear (5)",
         "title": "Mixed / Bear Dispersion",
         "subtitle": "5 high-dispersion equities including prolonged drawdown regimes",
+        "regime_presets": [
+            {"id": "full", "label": "Full", "start": None, "end": None},
+            {
+                "id": "2015_2016",
+                "label": "2015-16 Drawdown",
+                "start": "2015-07-14",
+                "end": "2016-12-30",
+            },
+            {
+                "id": "2017_2018",
+                "label": "2017-18 Dispersion",
+                "start": "2017-01-03",
+                "end": "2018-09-28",
+            },
+            {
+                "id": "q4_2018",
+                "label": "Q4 2018 Stress",
+                "start": "2018-09-20",
+                "end": "2019-04-26",
+            },
+        ],
     },
     "big": {
         "short_label": "Multi-Regime (15)",
         "title": "Aligned Multi-Regime Universe",
         "subtitle": "15 equities intersected to an exact common trading calendar",
+        "regime_presets": [
+            {"id": "full", "label": "Full", "start": None, "end": None},
+            {
+                "id": "2015_2016",
+                "label": "2015-16 Chop",
+                "start": "2015-07-14",
+                "end": "2016-06-30",
+            },
+            {
+                "id": "2017_2018",
+                "label": "2017-18 Bull",
+                "start": "2017-01-03",
+                "end": "2018-09-28",
+            },
+            {
+                "id": "q4_2018",
+                "label": "Q4 2018 Selloff",
+                "start": "2018-09-20",
+                "end": "2019-04-18",
+            },
+        ],
     },
 }
 
@@ -62,7 +146,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "FTL BCRP",
         "family": "FTL",
         "csv_template": "ftl_simplex_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "simplex_ftrl_entropic": {
@@ -78,7 +162,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "FTRL-Euc",
         "family": "Simplex OCO",
         "csv_template": "simplex_ftrl_euclidean_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "exponentiated_gradient": {
@@ -89,11 +173,51 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": True,
         "dashed": False,
     },
+    "log_barrier_ftrl": {
+        "label": "Log-Barrier FTRL (2023)",
+        "short_label": "LB-FTRL",
+        "family": "Modern OPS",
+        "csv_template": "log_barrier_ftrl_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
+    "soft_bayes": {
+        "label": "Soft-Bayes (ALT 2017)",
+        "short_label": "Soft-Bayes",
+        "family": "Modern OPS",
+        "csv_template": "soft_bayes_{ds}_stocks.csv",
+        "featured": False,
+        "dashed": False,
+    },
+    "damped_ons": {
+        "label": "Damped ONS (Sherman-Morrison)",
+        "short_label": "Damped ONS",
+        "family": "Modern OPS",
+        "csv_template": "damped_ons_{ds}_stocks.csv",
+        "featured": False,
+        "dashed": False,
+    },
+    "adahedge_meta": {
+        "label": "AdaHedge Meta-Allocator",
+        "short_label": "AdaHedge Meta",
+        "family": "Meta-Allocator",
+        "csv_template": "adahedge_meta_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
     "ftrl_opg": {
         "label": "FTRL-Proximal (OPG)",
         "short_label": "FTRL-OPG",
         "family": "FTRL Predictor",
         "csv_template": "ftrl_{ds}_stocks_opg.csv",
+        "featured": False,
+        "dashed": False,
+    },
+    "turnover_reg_ftrl_opg": {
+        "label": "Turnover-Reg FTRL (L1-KL)",
+        "short_label": "TReg FTRL",
+        "family": "Friction-Aware",
+        "csv_template": "turnover_reg_ftrl_opg_{ds}_stocks.csv",
         "featured": True,
         "dashed": False,
     },
@@ -102,7 +226,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "FTRL-RDA",
         "family": "FTRL Predictor",
         "csv_template": "ftrl_{ds}_stocks_rda.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "ftrl_xiao_rda": {
@@ -122,7 +246,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "dashed": False,
     },
     "risk_managed_eg": {
-        "label": "Risk-Managed EG",
+        "label": "Risk-Managed EG (Vol+DD)",
         "short_label": "Risk-Mgd EG",
         "family": "Risk-Managed",
         "csv_template": "risk_managed_eg_{ds}_stocks.csv",
@@ -137,15 +261,490 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": False,
         "dashed": False,
     },
+    "aci_risk_eg": {
+        "label": "ACI Conformal EG (DtACI)",
+        "short_label": "ACI Conformal",
+        "family": "Conformal Risk",
+        "csv_template": "aci_risk_eg_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
     "epsilon_greedy_0.1": {
         "label": "Epsilon-Greedy (e=0.1)",
         "short_label": "Eps-Greedy",
         "family": "Bandit",
         "csv_template": "epsilon_greedy_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
+        "dashed": False,
+    },
+    "tsallis_inf_bandit": {
+        "label": "Tsallis-INF Bandit (2021)",
+        "short_label": "Tsallis-INF",
+        "family": "Bandit",
+        "csv_template": "tsallis_inf_bandit_{ds}_stocks.csv",
+        "featured": False,
         "dashed": False,
     },
 }
+
+WEB_PRESETS: dict[str, list[str]] = {
+    "featured": [
+        "equal_weight",
+        "exponentiated_gradient",
+        "log_barrier_ftrl",
+        "adahedge_meta",
+        "turnover_reg_ftrl_opg",
+        "risk_managed_eg",
+        "aci_risk_eg",
+    ],
+    "modern_ops": [
+        "equal_weight",
+        "exponentiated_gradient",
+        "log_barrier_ftrl",
+        "soft_bayes",
+        "damped_ons",
+        "adahedge_meta",
+    ],
+    "risk": [
+        "equal_weight",
+        "exponentiated_gradient",
+        "risk_managed_eg",
+        "risk_managed_ftrl_entropic",
+        "aci_risk_eg",
+    ],
+    "friction": [
+        "equal_weight",
+        "ftrl_opg",
+        "turnover_reg_ftrl_opg",
+        "ftl_simplex_bcrp",
+        "exponentiated_gradient",
+    ],
+    "bandits": [
+        "equal_weight",
+        "epsilon_greedy_0.1",
+        "tsallis_inf_bandit",
+        "ftl_best_asset",
+    ],
+    "all": list(STRATEGY_METADATA.keys()),
+}
+
+
+def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            json.dump(payload, tmp_file, separators=(",", ":"))
+            tmp_file.write("\n")
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _round_opt(val: float | None, decimals: int) -> float | None:
+    if val is None:
+        return None
+    return round(float(val), decimals)
+
+
+def _serialize_strategy_metrics(m: PortfolioMetrics) -> dict[str, Any]:
+    meta = STRATEGY_METADATA[m.strategy_name]
+    return {
+        "id": m.strategy_name,
+        "label": meta["label"],
+        "short_label": meta["short_label"],
+        "family": meta["family"],
+        "featured": meta["featured"],
+        "dashed": meta["dashed"],
+        "cumulative_return": round(m.cumulative_return, 6),
+        "cumulative_gross_return": round(m.cumulative_gross_return, 6),
+        "cagr": round(m.cagr, 6),
+        "annualized_volatility": round(m.annualized_volatility, 6),
+        "sharpe_ratio": round(m.sharpe_ratio, 4),
+        "sortino_ratio": round(m.sortino_ratio, 4),
+        "max_drawdown": round(m.max_drawdown, 6),
+        "calmar_ratio": round(m.calmar_ratio, 4),
+        "var_95": round(m.var_95, 6),
+        "cvar_95": round(m.cvar_95, 6),
+        "mean_daily_turnover": round(m.mean_daily_turnover, 6),
+        "total_cost_drag": round(m.total_cost_drag, 6),
+        "regret_vs_best_stock": _round_opt(m.regret_vs_best_stock, 6),
+        "excess_return_vs_ew": _round_opt(m.excess_return_vs_ew, 6),
+        "paired_p_value_vs_ew": _round_opt(m.paired_p_value_vs_ew, 4),
+        "newey_west_t_stat_vs_ew": _round_opt(m.newey_west_t_stat_vs_ew, 3),
+        "newey_west_p_value_vs_ew": _round_opt(m.newey_west_p_value_vs_ew, 4),
+        "bh_q_value_vs_ew": _round_opt(m.bh_q_value_vs_ew, 4),
+        "by_q_value_vs_ew": _round_opt(m.by_q_value_vs_ew, 4),
+        "probabilistic_sharpe_ratio": _round_opt(m.probabilistic_sharpe_ratio, 4),
+        "deflated_sharpe_ratio": _round_opt(m.deflated_sharpe_ratio, 4),
+        "effective_trials": _round_opt(m.effective_trials, 3),
+        "mc_random_p_value": _round_opt(m.mc_random_p_value, 4),
+    }
+
+
+def _quantize_weekly_weights(
+    result: BacktestResult,
+    *,
+    sample_step: int = 5,
+    top_k: int = 6,
+) -> tuple[list[str], dict[str, Any]]:
+    """Downsample weights weekly and quantize Top-K assets + Other + Cash to permille (0..1000)."""
+    n_periods = len(result.dates)
+    indices = list(range(0, n_periods, sample_step))
+    if indices[-1] != n_periods - 1:
+        indices.append(n_periods - 1)
+
+    dates = [result.dates[i] for i in indices]
+    n_assets = len(result.tickers)
+
+    # Rank assets by average allocation weight across the full horizon.
+    mean_weights = [
+        sum(row[a] for row in result.weights_history) / float(n_periods)
+        for a in range(n_assets)
+    ]
+    top_indices = sorted(range(n_assets), key=mean_weights.__getitem__, reverse=True)[:top_k]
+    other_indices = [a for a in range(n_assets) if a not in top_indices]
+
+    labels: list[str] = [result.tickers[a] for a in top_indices]
+    has_other = len(other_indices) > 0
+    if has_other:
+        labels.append("Other")
+    labels.append("Cash")
+
+    n_bands = len(labels)
+    series: list[list[int]] = [[] for _ in range(n_bands)]
+
+    for idx in indices:
+        w_row = result.weights_history[idx]
+        raw_vals: list[float] = [w_row[a] for a in top_indices]
+        if has_other:
+            raw_vals.append(sum(w_row[a] for a in other_indices))
+        raw_vals.append(result.cash_weights[idx])
+
+        # Largest-remainder permille quantization so every column sums to exactly 1000.
+        scaled = [max(0.0, v) * 1000.0 for v in raw_vals]
+        floors = [int(v) for v in scaled]
+        rem = 1000 - sum(floors)
+        if rem > 0:
+            order = sorted(
+                range(n_bands),
+                key=lambda b: scaled[b] - float(floors[b]),
+                reverse=True,
+            )
+            for b in order[:rem]:
+                floors[b] += 1
+        elif rem < 0:
+            order = sorted(range(n_bands), key=lambda b: floors[b], reverse=True)
+            for b in order[: (-rem)]:
+                if floors[b] > 0:
+                    floors[b] -= 1
+
+        for b in range(n_bands):
+            series[b].append(floors[b])
+
+    return dates, {"labels": labels, "series": series}
+
+
+_COST_AWARE_STRATEGIES: frozenset[str] = frozenset(
+    {
+        "risk_managed_eg",
+        "risk_managed_ftrl_entropic",
+        "turnover_reg_ftrl_opg",
+        "adahedge_meta",
+    }
+)
+
+
+def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> BacktestResult:
+    """Recompute exact net returns & costs for a cost-agnostic strategy at ``cost_bps``.
+
+    Because a cost-agnostic strategy's weights, gross returns, and drifted one-way
+    turnovers are strictly invariant to ``cost_bps``, re-evaluating transaction costs
+    is bit-for-bit equivalent to re-running ``run_portfolio_backtest`` while cutting
+    multi-bps export runtime by >3x.
+    """
+    cost_rate = cost_bps / 10_000.0
+    tx_costs: list[float] = []
+    net_rets: list[float] = []
+    cum_net: list[float] = []
+    net_wealth = 1.0
+
+    for gross_r, turn in zip(result.gross_returns, result.turnovers, strict=True):
+        tx = turn * cost_rate
+        net_r = (1.0 + gross_r) * (1.0 - tx) - 1.0
+        net_wealth = max(1e-12, net_wealth * (1.0 + net_r))
+        tx_costs.append(tx)
+        net_rets.append(net_r)
+        cum_net.append(net_wealth - 1.0)
+
+    return BacktestResult(
+        strategy_name=result.strategy_name,
+        dates=result.dates,
+        tickers=result.tickers,
+        weights_history=result.weights_history,
+        cash_weights=result.cash_weights,
+        gross_returns=result.gross_returns,
+        net_returns=tuple(net_rets),
+        turnovers=result.turnovers,
+        transaction_costs=tuple(tx_costs),
+        cumulative_gross_returns=result.cumulative_gross_returns,
+        cumulative_net_returns=tuple(cum_net),
+        chosen_assets=result.chosen_assets,
+        risk_free_returns=result.risk_free_returns,
+    )
+
+
+def export_web_data_bundle(
+    output_dir: Path | str = DEFAULT_WEB_DATA_DIR,
+    *,
+    dataset_names: Sequence[str] | None = None,
+    bps_presets: Sequence[float] = DEFAULT_BPS_PRESETS,
+    mc_trials: int = 500,
+    seed: int = 42,
+    weight_sample_step: int = 5,
+    data_dir: Path | str | None = None,
+) -> dict[str, Path]:
+    """Run honest backend sweeps and write chunked ``schema_version: 2`` JSON artifacts."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ds_order = list(dataset_names) if dataset_names is not None else list(DATASETS.keys())
+    clean_bps = tuple(sorted({float(b) for b in bps_presets}))
+    if not clean_bps:
+        raise ValueError("bps_presets must contain at least one cost value.")
+    default_bps = 10.0 if 10.0 in clean_bps else clean_bps[0]
+    default_bps_key = f"{default_bps:g}"
+
+    manifest_datasets: dict[str, Any] = {}
+    written_paths: dict[str, Path] = {}
+
+    for ds_key in ds_order:
+        tickers, default_entries = DATASETS[ds_key]
+        dataset = AlignedStockDataset.from_tickers(
+            tickers,
+            max_entries=default_entries,
+            data_dir=data_dir or DEFAULT_DATA_DIR,
+            auto_fetch=False,
+        )
+        ds_meta = DATASET_METADATA.get(
+            ds_key,
+            {
+                "short_label": ds_key.capitalize(),
+                "title": ds_key.capitalize(),
+                "subtitle": "",
+                "regime_presets": [{"id": "full", "label": "Full", "start": None, "end": None}],
+            },
+        )
+
+        # Run cost-agnostic strategies and epsilon sweep once per dataset, then reprice exactly.
+        base_strategies = build_default_strategies(seed=seed, cost_bps=0.0, suite="all")
+        agnostic_base_results: dict[str, BacktestResult] = {}
+        for key, strat in base_strategies:
+            if strat.name not in _COST_AWARE_STRATEGIES:
+                agnostic_base_results[key] = run_portfolio_backtest(strat, dataset, cost_bps=0.0)
+
+        base_eps_results: list[tuple[float, BacktestResult]] = [
+            (
+                eps,
+                run_portfolio_backtest(
+                    EpsilonGreedyPortfolio(
+                        epsilon=eps,
+                        seed=seed + offset,
+                        initial_exploration=True,
+                        name=f"epsilon_greedy_{eps:g}",
+                    ),
+                    dataset,
+                    cost_bps=0.0,
+                ),
+            )
+            for offset, eps in enumerate(EPSILON_SWEEP_VALUES)
+        ]
+
+        by_bps: dict[str, Any] = {}
+        weights_strategies: dict[str, Any] = {}
+        weight_dates: list[str] = []
+
+        for bps in clean_bps:
+            bps_key = f"{bps:g}"
+            mc_returns = simulate_random_choice_baseline(
+                dataset.return_matrix,
+                n_trials=mc_trials,
+                cost_bps=bps,
+                seed=seed,
+            )
+            sorted_mc = sorted(mc_returns)
+            mid = len(sorted_mc) // 2
+            mc_median = (
+                sorted_mc[mid]
+                if len(sorted_mc) % 2 == 1
+                else 0.5 * (sorted_mc[mid - 1] + sorted_mc[mid])
+            )
+            mc_mean = sum(mc_returns) / float(len(mc_returns))
+
+            strategies = build_default_strategies(seed=seed, cost_bps=bps, suite="all")
+            results_by_key: dict[str, BacktestResult] = {}
+            for key, strat in strategies:
+                if key in agnostic_base_results:
+                    results_by_key[key] = _reprice_backtest_result(agnostic_base_results[key], bps)
+                else:
+                    results_by_key[key] = run_portfolio_backtest(strat, dataset, cost_bps=bps)
+
+            ew_res = results_by_key["equal_weight"]
+            ordered_results: list[BacktestResult] = []
+            metrics_list: list[PortfolioMetrics] = []
+            for key, _ in strategies:
+                res = results_by_key[key]
+                ordered_results.append(res)
+                metrics_list.append(
+                    compute_portfolio_metrics(
+                        res,
+                        dataset=dataset,
+                        equal_weight_result=ew_res,
+                        mc_random_cum_returns=mc_returns,
+                    )
+                )
+            metrics_list = apply_multiple_testing_adjustments(
+                ordered_results,
+                metrics_list,
+                benchmark_name="equal_weight",
+            )
+
+            # Encode cumulative net returns as integer basis points (10000 == +100.00%)
+            # for 0.01% fidelity at ~35% smaller static JSON payload size.
+            traces_bps: dict[str, list[int]] = {}
+            strat_summaries: list[dict[str, Any]] = []
+            for res, metrics in zip(ordered_results, metrics_list, strict=True):
+                s_name = metrics.strategy_name
+                if s_name not in STRATEGY_METADATA:
+                    continue
+                traces_bps[s_name] = [round(v * 10_000.0) for v in res.cumulative_net_returns]
+                strat_summaries.append(_serialize_strategy_metrics(metrics))
+
+                if bps_key == default_bps_key:
+                    w_dates, w_payload = _quantize_weekly_weights(
+                        res,
+                        sample_step=weight_sample_step,
+                        top_k=6,
+                    )
+                    if not weight_dates:
+                        weight_dates = w_dates
+                    weights_strategies[s_name] = w_payload
+
+            eps_sweep = [
+                {
+                    "epsilon": eps,
+                    "final_return": round(
+                        _reprice_backtest_result(base_res, bps).cumulative_net_returns[-1], 6
+                    ),
+                }
+                for eps, base_res in base_eps_results
+            ]
+
+            n_eff = metrics_list[0].effective_trials if metrics_list else None
+            by_bps[bps_key] = {
+                "cost_bps": bps,
+                "mc_median_return": round(mc_median, 6),
+                "mc_mean_return": round(mc_mean, 6),
+                "effective_trials": _round_opt(n_eff, 3),
+                "strategies": strat_summaries,
+                "traces_bps": traces_bps,
+                "epsilon_sweep": eps_sweep,
+            }
+
+        ds_filename = f"ds_{ds_key}.json"
+        weights_filename = f"weights_{ds_key}.json"
+
+        ds_payload: dict[str, Any] = {
+            "schema_version": 2,
+            "id": ds_key,
+            "short_label": ds_meta["short_label"],
+            "title": ds_meta["title"],
+            "subtitle": ds_meta["subtitle"],
+            "tickers": list(dataset.tickers),
+            "start_date": dataset.start_date,
+            "end_date": dataset.end_date,
+            "n_periods": dataset.n_periods,
+            "mc_trials": mc_trials,
+            "bps_presets": [f"{b:g}" for b in clean_bps],
+            "default_bps": default_bps_key,
+            "trace_scale": 10000,
+            "regime_presets": ds_meta["regime_presets"],
+            "dates": list(dataset.dates),
+            "by_bps": by_bps,
+        }
+        weights_payload: dict[str, Any] = {
+            "schema_version": 2,
+            "id": ds_key,
+            "cost_bps": default_bps,
+            "sample_step": weight_sample_step,
+            "unit": "permille",
+            "dates": weight_dates,
+            "strategies": weights_strategies,
+        }
+
+        written_paths[ds_filename] = _atomic_write_json(out_dir / ds_filename, ds_payload)
+        written_paths[weights_filename] = _atomic_write_json(
+            out_dir / weights_filename,
+            weights_payload,
+        )
+
+        manifest_datasets[ds_key] = {
+            "id": ds_key,
+            "short_label": ds_meta["short_label"],
+            "title": ds_meta["title"],
+            "subtitle": ds_meta["subtitle"],
+            "tickers": list(dataset.tickers),
+            "start_date": dataset.start_date,
+            "end_date": dataset.end_date,
+            "n_periods": dataset.n_periods,
+            "data_file": ds_filename,
+            "weights_file": weights_filename,
+            "regime_presets": ds_meta["regime_presets"],
+        }
+
+    strategy_catalog = [
+        {
+            "id": sid,
+            "label": meta["label"],
+            "short_label": meta["short_label"],
+            "family": meta["family"],
+            "featured": meta["featured"],
+            "dashed": meta["dashed"],
+        }
+        for sid, meta in STRATEGY_METADATA.items()
+    ]
+
+    manifest_payload: dict[str, Any] = {
+        "schema_version": 2,
+        "repo_url": "https://github.com/jsontm/ml_portfolio_risk_manager",
+        "default_dataset": "big" if "big" in ds_order else ds_order[0],
+        "default_bps": default_bps_key,
+        "bps_presets": [f"{b:g}" for b in clean_bps],
+        "mc_trials": mc_trials,
+        "seed": seed,
+        "dataset_order": ds_order,
+        "datasets": manifest_datasets,
+        "strategies": strategy_catalog,
+        "presets": WEB_PRESETS,
+    }
+    written_paths["manifest.json"] = _atomic_write_json(
+        out_dir / "manifest.json",
+        manifest_payload,
+    )
+    return written_paths
 
 
 def _read_strategy_trace(
@@ -205,7 +804,7 @@ def build_web_explorer_payload(
     *,
     decimals: int = 5,
 ) -> dict[str, Any]:
-    """Assemble the compact JSON payload consumed by ``web/app.js``."""
+    """Assemble the legacy single-file ``schema_version: 1`` JSON payload from CSVs."""
     src_dir = Path(input_dir)
     summary_path = src_dir / "summary_report.json"
     if not summary_path.is_file():
@@ -255,21 +854,14 @@ def build_web_explorer_payload(
                     "cvar_95": round(float(strat["cvar_95"]), 6),
                     "mean_daily_turnover": round(float(strat["mean_daily_turnover"]), 6),
                     "total_cost_drag": round(float(strat["total_cost_drag"]), 6),
-                    "regret_vs_best_stock": (
-                        round(float(strat["regret_vs_best_stock"]), 6)
-                        if strat["regret_vs_best_stock"] is not None
-                        else None
+                    "regret_vs_best_stock": _round_opt(strat.get("regret_vs_best_stock"), 6),
+                    "paired_p_value_vs_ew": _round_opt(strat.get("paired_p_value_vs_ew"), 4),
+                    "newey_west_p_value_vs_ew": _round_opt(
+                        strat.get("newey_west_p_value_vs_ew"), 4
                     ),
-                    "paired_p_value_vs_ew": (
-                        round(float(strat["paired_p_value_vs_ew"]), 4)
-                        if strat["paired_p_value_vs_ew"] is not None
-                        else None
-                    ),
-                    "mc_random_p_value": (
-                        round(float(strat["mc_random_p_value"]), 4)
-                        if strat["mc_random_p_value"] is not None
-                        else None
-                    ),
+                    "bh_q_value_vs_ew": _round_opt(strat.get("bh_q_value_vs_ew"), 4),
+                    "deflated_sharpe_ratio": _round_opt(strat.get("deflated_sharpe_ratio"), 4),
+                    "mc_random_p_value": _round_opt(strat.get("mc_random_p_value"), 4),
                 }
             )
 
@@ -318,56 +910,78 @@ def export_web_data(
     *,
     decimals: int = 5,
 ) -> Path:
-    """Build and atomically write the compact JSON dataset for the interactive web chart."""
+    """Build and atomically write the legacy single-file JSON payload."""
     payload = build_web_explorer_payload(input_dir=input_dir, decimals=decimals)
-    target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    return _atomic_write_json(Path(output_path), payload)
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.stem}_",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            json.dump(payload, tmp_file, separators=(",", ":"))
-            tmp_file.write("\n")
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
-    return target
+def _parse_bps_presets(raw: str) -> tuple[float, ...]:
+    vals = [float(item.strip()) for item in raw.split(",") if item.strip()]
+    if not vals or any(v < 0.0 for v in vals):
+        raise ValueError(f"Invalid --cost-sweep values: {raw!r}.")
+    return tuple(vals)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="export-web-data",
-        description="Export compact JSON bundle for the interactive backtest web explorer.",
+        description="Export chunked v2 JSON bundles (or legacy single-file JSON) for web/.",
     )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_WEB_DATA_DIR,
+        help=(
+            f"Destination directory for schema_version 2 chunks (default: {DEFAULT_WEB_DATA_DIR})."
+        ),
+    )
+    parser.add_argument(
+        "--cost-sweep",
+        type=str,
+        default="0,10,25,50",
+        help="Comma-separated cost bps presets for chunked v2 export (default: 0,10,25,50).",
+    )
+    parser.add_argument(
+        "--mc-trials",
+        type=int,
+        default=500,
+        help="Monte Carlo random-choice trials per cost preset (default: 500).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     parser.add_argument(
         "--input-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
-        help="Directory containing backtest CSVs and summary_report.json.",
+        help=(
+            "Directory containing backtest CSVs and summary_report.json "
+            "(for --output legacy mode)."
+        ),
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=DEFAULT_WEB_DATA_PATH,
-        help="Destination path for backtest_explorer.json.",
+        default=None,
+        help="Optional legacy single-file output path (schema_version 1).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    written = export_web_data(input_dir=args.input_dir, output_path=args.output)
-    print(f"Exported web explorer dataset: {written}")
+
+    if args.output is not None:
+        written = export_web_data(input_dir=args.input_dir, output_path=args.output)
+        print(f"Exported legacy single-file web dataset: {written}")
+        return 0
+
+    bps_presets = _parse_bps_presets(args.cost_sweep)
+    written_map = export_web_data_bundle(
+        output_dir=args.output_dir,
+        bps_presets=bps_presets,
+        mc_trials=args.mc_trials,
+        seed=args.seed,
+    )
+    print(
+        f"Exported chunked v2 web explorer bundle ({len(written_map)} files) -> {args.output_dir}"
+    )
+    for fname, fpath in sorted(written_map.items()):
+        print(f"  {fname:<24} {fpath.stat().st_size / 1024.0:6.1f} KB")
     return 0
 
 

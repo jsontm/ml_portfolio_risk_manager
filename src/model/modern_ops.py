@@ -1,0 +1,793 @@
+"""Post-2019 Online Portfolio Selection (OPS), bandit, and scale-free meta-allocator strategies.
+
+All strategies implement the strictly causal :class:`PortfolioStrategy` protocol using
+Python 3.10+ standard library only (zero external runtime dependencies).
+"""
+
+from __future__ import annotations
+
+import math
+import operator
+import random
+from collections.abc import Sequence
+from typing import Literal
+
+from src.model.portfolio_oco import (
+    _MIN_PRICE_RELATIVE,
+    PortfolioStrategy,
+    _validate_asset_returns,
+    project_simplex,
+)
+
+
+def _solve_log_barrier_simplex(
+    cum_grad: Sequence[float],
+    numerators: Sequence[float],
+) -> list[float]:
+    """Solve ``sum_i numerators[i] / (cum_grad[i] + lam) = 1`` for ``lam > -min(cum_grad)``.
+
+    Uses exact analytical brackets ``[-min_L + c_min, -min_L + sum(c)]`` and safeguarded
+    Newton-bisection (quadratic convergence in ~6-10 iterations to <1e-13).
+    """
+    n = len(cum_grad)
+    if n == 0 or len(numerators) != n:
+        raise ValueError("cum_grad and numerators must be non-empty with equal length.")
+    if any(c <= 0.0 or not math.isfinite(c) for c in numerators):
+        raise ValueError("All numerators must be finite and strictly positive.")
+
+    min_g = min(cum_grad)
+    # Shift by min_g so shifted_g >= 0 with at least one exact 0.0 for numerical precision.
+    shifted = [g - min_g for g in cum_grad]
+    total_c = sum(numerators)
+    c_at_min = sum(c for s, c in zip(shifted, numerators, strict=True) if s <= 1e-15)
+    c_at_min = max(c_at_min, min(numerators))
+
+    # Solve sum_i c_i / (shifted_i + mu) = 1 for mu = lam + min_g > 0.
+    lo = max(1e-15, c_at_min * (1.0 - 1e-12))
+    hi = total_c * (1.0 + 1e-12)
+    mu = 0.5 * (lo + hi)
+
+    for _ in range(60):
+        f_val = -1.0
+        df_val = 0.0
+        for s_i, c_i in zip(shifted, numerators, strict=True):
+            denom = s_i + mu
+            inv = 1.0 / denom
+            f_val += c_i * inv
+            df_val -= c_i * inv * inv
+
+        if abs(f_val) <= 1e-13:
+            break
+        if f_val > 0.0:
+            lo = mu
+        else:
+            hi = mu
+        if hi - lo <= 1e-14 * max(1.0, abs(mu)):
+            mu = 0.5 * (lo + hi)
+            break
+        if df_val < 0.0:
+            cand = mu - f_val / df_val
+            mu = cand if lo < cand < hi else 0.5 * (lo + hi)
+        else:
+            mu = 0.5 * (lo + hi)
+
+    weights = [c_i / (s_i + mu) for s_i, c_i in zip(shifted, numerators, strict=True)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+class LogBarrierFTRLPortfolio:
+    """Optimistic Log-Barrier FTRL for Online Portfolio Selection (Tsai, Lin & Li, NeurIPS 2023).
+
+    Minimizes linearized log-wealth loss ``ell_t(w) = -log(w^T x_t)`` over the simplex with
+    the self-concordant log-barrier regularizer ``phi(w) = -sum_i log(w_i)``, yielding
+    data-dependent gradual-variation bounds in ``O(d log(1/eps))`` per round without
+    assuming Lipschitzness or smoothness.
+
+    Supports three optimism modes:
+      - ``"multiplicative"`` (default, Tsai et al. 2023 Alg. 2): implicit multiplicative-gradient
+        optimism ``w_i(lam) = (1 - eta_t * m_hat_i) / (eta_t * (L_{t-1, i} + lam))`` with
+        stability clamp ``|eta_t * m_hat_i| <= 0.5``.
+      - ``"prev_grad"``: dual-space optimistic gradient ``L_{t-1} + g_{t-1}``.
+      - ``"none"``: standard non-optimistic Log-Barrier FTRL.
+
+    Because the log-barrier Hessian at ``1/d`` scales as ``d^2`` (``d`` times stiffer than
+    negative entropy), ``scale_eta_by_dim=True`` (default) scales the learning rate by ``d``
+    so portfolio weights adapt meaningfully instead of degenerating to Equal-Weight.
+    """
+
+    def __init__(
+        self,
+        eta: float = 1.0,
+        *,
+        adaptive_lr: bool = True,
+        scale_eta_by_dim: bool = True,
+        optimism: Literal["multiplicative", "prev_grad", "none"] = "multiplicative",
+        name: str | None = None,
+    ) -> None:
+        if not math.isfinite(eta) or eta <= 0.0:
+            raise ValueError(f"eta must be finite and > 0, got {eta!r}.")
+        if optimism not in {"multiplicative", "prev_grad", "none"}:
+            raise ValueError(
+                f"optimism must be 'multiplicative', 'prev_grad', or 'none', got {optimism!r}."
+            )
+
+        self.eta: float = float(eta)
+        self.adaptive_lr: bool = adaptive_lr
+        self.scale_eta_by_dim: bool = scale_eta_by_dim
+        self.optimism: Literal["multiplicative", "prev_grad", "none"] = optimism
+        self._name = name or f"log_barrier_ftrl_{optimism}"
+
+        self._n_assets: int = 0
+        self._cum_grad: list[float] = []
+        self._last_grad: list[float] = []
+        self._last_mult_grad: list[float] = []
+        self._cum_local_var: float = 0.0
+        self._weights: list[float] = []
+        self._step: int = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._cum_grad = [0.0] * n_assets
+        self._last_grad = [-1.0] * n_assets
+        self._last_mult_grad = [-1.0 / float(n_assets)] * n_assets
+        self._cum_local_var = 0.0
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        self._step = 0
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(w * rel for w, rel in zip(self._weights, x_t, strict=True)),
+        )
+
+        # Dual gradient g_t = -x_t / (w_t^T x_t), mult gradient m_t = w_t * g_t in [-1, 0].
+        grad = [-rel / portfolio_rel for rel in x_t]
+        mult_grad = [w * g for w, g in zip(self._weights, grad, strict=True)]
+
+        # Data-dependent local-norm variation V_t (Tsai, Lin & Li, NeurIPS 2023):
+        # stays small on calm equity data while decaying O(1/sqrt(t)) under adversarial shocks.
+        if self.optimism == "multiplicative":
+            local_var = sum(
+                (m_i - pm_i) ** 2
+                for m_i, pm_i in zip(mult_grad, self._last_mult_grad, strict=True)
+            )
+        elif self.optimism == "prev_grad":
+            local_var = sum(
+                (w_i * (g_i - pg_i)) ** 2
+                for w_i, g_i, pg_i in zip(self._weights, grad, self._last_grad, strict=True)
+            )
+        else:
+            local_var = sum(
+                (w_i * (g_i + 1.0)) ** 2 for w_i, g_i in zip(self._weights, grad, strict=True)
+            )
+
+        self._cum_local_var += local_var
+        for idx, g_i in enumerate(grad):
+            self._cum_grad[idx] += g_i
+
+        self._last_grad = grad
+        self._last_mult_grad = mult_grad
+        self._step += 1
+
+        base_eta = self.eta * float(self._n_assets) if self.scale_eta_by_dim else self.eta
+        eta_t = (
+            base_eta / math.sqrt(1.0 + self._cum_local_var) if self.adaptive_lr else base_eta
+        )
+
+        if self.optimism == "multiplicative":
+            # Enforce stability invariant |eta_t * m_hat_i| <= 0.5 (centered around mean -1/d).
+            mean_m = sum(mult_grad) / float(self._n_assets)
+            numerators: list[float] = []
+            for m_i in mult_grad:
+                delta = max(-0.5, min(0.5, eta_t * (m_i - mean_m)))
+                numerators.append((1.0 - delta) / eta_t)
+            effective_grad = self._cum_grad
+        elif self.optimism == "prev_grad":
+            numerators = [1.0 / eta_t] * self._n_assets
+            effective_grad = [
+                cg + g_prev for cg, g_prev in zip(self._cum_grad, grad, strict=True)
+            ]
+        else:
+            numerators = [1.0 / eta_t] * self._n_assets
+            effective_grad = self._cum_grad
+
+        self._weights = _solve_log_barrier_simplex(effective_grad, numerators)
+
+
+class SoftBayesPortfolio:
+    """Soft-Bayes Online Portfolio Selection (Orseau, Lattimore & Legg, ALT 2017).
+
+    Pure ``O(d)``-per-round fast-rate universal log-loss update interpolating between
+    previous weights and Bayesian posterior wealth weights:
+        ``w_{t+1, i} = (1 - eta_t) * w_{t, i} + eta_t * w_{t, i} * x_{t, i} / (w_t^T x_t)``.
+    """
+
+    def __init__(
+        self,
+        eta: float = 0.5,
+        *,
+        adaptive_lr: bool = True,
+        name: str = "soft_bayes",
+    ) -> None:
+        if not math.isfinite(eta) or not (0.0 < eta <= 1.0):
+            raise ValueError(f"eta must be in (0, 1], got {eta!r}.")
+        self.eta: float = float(eta)
+        self.adaptive_lr: bool = adaptive_lr
+        self._name = name
+        self._n_assets: int = 0
+        self._weights: list[float] = []
+        self._step: int = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        self._step = 0
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(w * rel for w, rel in zip(self._weights, x_t, strict=True)),
+        )
+        self._step += 1
+        if self.adaptive_lr:
+            eta_t = min(1.0, self.eta * math.sqrt(float(self._n_assets) / float(self._step)))
+        else:
+            eta_t = self.eta
+
+        one_minus = 1.0 - eta_t
+        updated = [
+            one_minus * w + eta_t * (w * rel / portfolio_rel)
+            for w, rel in zip(self._weights, x_t, strict=True)
+        ]
+        total = sum(updated)
+        self._weights = [w / total for w in updated] if total > 0.0 else [
+            1.0 / float(self._n_assets)
+        ] * self._n_assets
+
+
+def _matvec(mat: Sequence[Sequence[float]], vec: Sequence[float]) -> list[float]:
+    mul = operator.mul
+    return [sum(map(mul, row, vec)) for row in mat]
+
+
+def _project_mahalanobis_simplex(
+    y: Sequence[float],
+    mat_a: Sequence[Sequence[float]],
+    warm_start: Sequence[float],
+    *,
+    lipschitz_bound: float,
+    max_iter: int = 40,
+    tol: float = 1e-8,
+) -> list[float]:
+    """Solve ``argmin_{w in Delta_d} 0.5 * (w - y)^T A (w - y)`` via warm-started FISTA."""
+    if min(y) >= 0.0 and abs(sum(y) - 1.0) <= 1e-11:
+        s_y = sum(y)
+        return [yi / s_y for yi in y]
+
+    step = 1.0 / max(1e-12, lipschitz_bound)
+    d = len(y)
+    inv_d = 1.0 / float(d)
+    w = list(warm_start)
+    z = list(warm_start)
+    t_fista = 1.0
+    ay = _matvec(mat_a, y)
+    mul = operator.mul
+    sub = operator.sub
+
+    for _ in range(max_iter):
+        az = _matvec(mat_a, z)
+        grad = list(map(sub, az, ay))
+
+        # KKT duality gap on the simplex: max_i <grad, z - e_i> = <grad, z> - min_i grad_i.
+        if sum(map(mul, grad, z)) - min(grad) <= tol:
+            w = z
+            break
+
+        # Project gradient onto simplex tangent plane (invariant under project_simplex,
+        # eliminates normal-direction numerical noise).
+        mean_g = sum(grad) * inv_d
+        cand = [zi - step * (gi - mean_g) for zi, gi in zip(z, grad, strict=True)]
+        w_next = project_simplex(cand, z=1.0)
+
+        # Adaptive restart if momentum opposes descent direction.
+        if sum((zi - wn) * (wn - wi) for zi, wn, wi in zip(z, w_next, w, strict=True)) > 0.0:
+            t_fista = 1.0
+            z = list(w_next)
+        else:
+            t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_fista * t_fista))
+            mom = (t_fista - 1.0) / t_next
+            z = [wn + mom * (wn - wi) for wn, wi in zip(w_next, w, strict=True)]
+            t_fista = t_next
+        w = w_next
+
+    return w
+
+
+class DampedOnlineNewtonPortfolio:
+    """Curvature-adaptive Damped Online Newton Step (Hazan et al. 2007; Mhammedi & Rakhlin 2022).
+
+    Maintains ``A_t = damping * I + sum_{s=1}^t g_s g_s^T`` and its exact inverse ``A_t^{-1}``
+    in ``O(d^2)`` per round via Sherman-Morrison rank-1 updates, followed by warm-started
+    FISTA Mahalanobis simplex projection using the exact simplex tangent-space smoothness
+    bound ``L_tan = damping + sum_{s=1}^t ||g_s - mean(g_s) 1||_2^2``.
+    """
+
+    def __init__(
+        self,
+        beta: float = 1.0,
+        *,
+        damping: float = 1.0,
+        max_proj_iter: int = 40,
+        proj_tol: float = 1e-8,
+        name: str = "damped_ons",
+    ) -> None:
+        if not math.isfinite(beta) or beta <= 0.0:
+            raise ValueError(f"beta must be finite and > 0, got {beta!r}.")
+        if not math.isfinite(damping) or damping <= 0.0:
+            raise ValueError(f"damping must be finite and > 0, got {damping!r}.")
+        if max_proj_iter < 1:
+            raise ValueError(f"max_proj_iter must be >= 1, got {max_proj_iter!r}.")
+        if not math.isfinite(proj_tol) or proj_tol <= 0.0:
+            raise ValueError(f"proj_tol must be finite and > 0, got {proj_tol!r}.")
+
+        self.beta: float = float(beta)
+        self.damping: float = float(damping)
+        self.max_proj_iter: int = max_proj_iter
+        self.proj_tol: float = float(proj_tol)
+        self._name = name
+
+        self._n_assets: int = 0
+        self._weights: list[float] = []
+        self._mat_a: list[list[float]] = []
+        self._mat_a_inv: list[list[float]] = []
+        self._tangent_lipschitz: float = 0.0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        self._mat_a = [
+            [self.damping if i == j else 0.0 for j in range(n_assets)]
+            for i in range(n_assets)
+        ]
+        inv_damp = 1.0 / self.damping
+        self._mat_a_inv = [
+            [inv_damp if i == j else 0.0 for j in range(n_assets)]
+            for i in range(n_assets)
+        ]
+        self._tangent_lipschitz = self.damping
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(map(operator.mul, self._weights, x_t)),
+        )
+        inv_rel = -1.0 / portfolio_rel
+        grad = [rel * inv_rel for rel in x_t]
+
+        # Exact O(d^2) rank-1 update to A_t and Sherman-Morrison update to A_t^{-1}.
+        u = _matvec(self._mat_a_inv, grad)
+        denom = 1.0 + sum(map(operator.mul, grad, u))
+        inv_denom = 1.0 / max(1e-15, denom)
+
+        d = self._n_assets
+        mat_a = self._mat_a
+        mat_inv = self._mat_a_inv
+        for i in range(d):
+            gi = grad[i]
+            ui = u[i]
+            ui_scaled = ui * inv_denom
+            row_a = mat_a[i]
+            row_inv = mat_inv[i]
+            for j in range(i, d):
+                new_a = row_a[j] + gi * grad[j]
+                row_a[j] = new_a
+                mat_a[j][i] = new_a
+
+                new_inv = row_inv[j] - ui_scaled * u[j]
+                row_inv[j] = new_inv
+                mat_inv[j][i] = new_inv
+
+        # Exact simplex tangent-space smoothness upper bound (orthogonal to 1_d).
+        mean_g = sum(grad) / float(d)
+        self._tangent_lipschitz += sum((g - mean_g) ** 2 for g in grad)
+
+        # Unconstrained Newton step y = w_t - (1 / beta) * A_t^{-1} g_t.
+        newton_dir = _matvec(mat_inv, grad)
+        inv_beta = 1.0 / self.beta
+        y = [w - inv_beta * nd for w, nd in zip(self._weights, newton_dir, strict=True)]
+
+        # Exact closed-form Mahalanobis projection onto {1^T w = 1}:
+        # w_eq = y - ((sum(y) - 1) / (1^T A_t^{-1} 1)) * A_t^{-1} 1.
+        # Whenever w_eq >= 0, it is the exact KKT simplex projection in zero FISTA iterations.
+        inv_ones = [sum(row) for row in mat_inv]
+        denom_ones = sum(inv_ones)
+        if denom_ones > 1e-15:
+            lam_eq = (sum(y) - 1.0) / denom_ones
+            w_eq = [yi - lam_eq * io for yi, io in zip(y, inv_ones, strict=True)]
+            if min(w_eq) >= -1e-12:
+                w_pos = [max(0.0, wi) for wi in w_eq]
+                total = sum(w_pos)
+                self._weights = [wi / total for wi in w_pos]
+                return
+
+        self._weights = _project_mahalanobis_simplex(
+            y,
+            mat_a,
+            self._weights,
+            lipschitz_bound=self._tangent_lipschitz,
+            max_iter=self.max_proj_iter,
+            tol=self.proj_tol,
+        )
+
+
+def _solve_tsallis_half_simplex(
+    cum_losses: Sequence[float],
+    eta: float,
+) -> list[float]:
+    """Solve ``sum_i (eta * (cum_losses[i] + lam))^{-2} = 1`` for ``lam > -min(cum_losses)``.
+
+    Exact KKT solution for 1/2-Tsallis entropy FTRL
+    ``argmin_{p in Delta_K} <L, p> - (2/eta) sum sqrt(p_i)`` via exact analytical
+    brackets ``[sqrt(m_min)/eta, sqrt(K)/eta]`` and safeguarded Newton.
+    """
+    k = len(cum_losses)
+    if k == 0:
+        raise ValueError("cum_losses must be non-empty.")
+    if not math.isfinite(eta) or eta <= 0.0:
+        raise ValueError(f"eta must be finite and > 0, got {eta!r}.")
+
+    min_l = min(cum_losses)
+    shifted = [loss - min_l for loss in cum_losses]
+    m_min = max(1, sum(1 for s in shifted if s <= 1e-15))
+
+    inv_eta = 1.0 / eta
+    lo = math.sqrt(float(m_min)) * inv_eta * (1.0 - 1e-12)
+    hi = math.sqrt(float(k)) * inv_eta * (1.0 + 1e-12)
+    mu = 0.5 * (lo + hi)
+
+    for _ in range(60):
+        f_val = -1.0
+        df_val = 0.0
+        for s_i in shifted:
+            z = eta * (s_i + mu)
+            inv_z = 1.0 / max(1e-15, z)
+            inv_z2 = inv_z * inv_z
+            f_val += inv_z2
+            df_val -= 2.0 * eta * inv_z2 * inv_z
+
+        if abs(f_val) <= 1e-13:
+            break
+        if f_val > 0.0:
+            lo = mu
+        else:
+            hi = mu
+        if hi - lo <= 1e-14 * max(1.0, abs(mu)):
+            mu = 0.5 * (lo + hi)
+            break
+        if df_val < 0.0:
+            cand = mu - f_val / df_val
+            mu = cand if lo < cand < hi else 0.5 * (lo + hi)
+        else:
+            mu = 0.5 * (lo + hi)
+
+    probs = [1.0 / (max(1e-15, eta * (s_i + mu)) ** 2) for s_i in shifted]
+    total = sum(probs)
+    return [p / total for p in probs]
+
+
+class TsallisINFPortfolio:
+    """Best-of-Both-Worlds 1/2-Tsallis-INF bandit portfolio (Zimmert & Seldin, JMLR 2021).
+
+    True single-asset bandit-feedback strategy directly comparable to
+    :class:`EpsilonGreedyPortfolio`:
+      - Samples one arm ``I_t ~ p_t`` and invests 100% in asset ``I_t``.
+      - Maps realized log-return strictly into bounded ``[0, 1]`` loss via
+        ``ell = clip((return_clip - log(1 + r)) / (2 * return_clip), 0, 1)``.
+      - Updates cumulative loss estimates via Zimmert & Seldin (2021) Section 4
+        Reduced-Variance importance weighting ``(ell - b_i) * I[i == I_t] / p_i + b_i``
+        with ``b_i = 0.5 * I[p_i >= eta_t]`` and solves 1/2-Tsallis FTRL in ``O(K)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        eta: float = 1.0,
+        return_clip: float = 0.15,
+        min_hold_days: int = 1,
+        seed: int | None = 42,
+        name: str = "tsallis_inf_bandit",
+    ) -> None:
+        if not math.isfinite(eta) or eta <= 0.0:
+            raise ValueError(f"eta must be finite and > 0, got {eta!r}.")
+        if not math.isfinite(return_clip) or return_clip <= 0.0:
+            raise ValueError(f"return_clip must be finite and > 0, got {return_clip!r}.")
+        if min_hold_days < 1:
+            raise ValueError(f"min_hold_days must be >= 1, got {min_hold_days!r}.")
+
+        self.eta: float = float(eta)
+        self.return_clip: float = float(return_clip)
+        self.min_hold_days: int = min_hold_days
+        self.seed: int | None = seed
+        self._name = name
+
+        self._rng: random.Random = random.Random(seed)
+        self._n_assets: int = 0
+        self._cum_losses: list[float] = []
+        self._probs: list[float] = []
+        self._step: int = 0
+        self._active_arm: int | None = None
+        self._hold_counter: int = 0
+        self._block_loss_sum: float = 0.0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def arm_probabilities(self) -> list[float]:
+        """Current 1/2-Tsallis-INF arm sampling probabilities ``p_t``."""
+        return list(self._probs)
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._rng = random.Random(self.seed)
+        self._n_assets = n_assets
+        self._cum_losses = [0.0] * n_assets
+        self._probs = [1.0 / float(n_assets)] * n_assets
+        self._step = 0
+        self._active_arm = None
+        self._hold_counter = 0
+        self._block_loss_sum = 0.0
+
+    def _sample_arm(self) -> int:
+        u = self._rng.random()
+        acc = 0.0
+        for idx, prob in enumerate(self._probs):
+            acc += prob
+            if u < acc:
+                return idx
+        return self._n_assets - 1
+
+    def _bounded_loss(self, simple_return: float) -> float:
+        log_ret = math.log(max(_MIN_PRICE_RELATIVE, 1.0 + simple_return))
+        scaled = (self.return_clip - log_ret) / (2.0 * self.return_clip)
+        return max(0.0, min(1.0, scaled))
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        if self._active_arm is None or self._hold_counter == 0:
+            self._active_arm = self._sample_arm()
+        arm = self._active_arm
+        return [1.0 if idx == arm else 0.0 for idx in range(self._n_assets)]
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        arm = self._active_arm if self._active_arm is not None else self._sample_arm()
+
+        # Bandit feedback: observe ONLY the chosen arm's return.
+        self._block_loss_sum += self._bounded_loss(rets[arm])
+        self._hold_counter += 1
+        if self._hold_counter < self.min_hold_days:
+            return
+
+        avg_loss = self._block_loss_sum / float(self._hold_counter)
+        self._block_loss_sum = 0.0
+        self._hold_counter = 0
+        self._active_arm = None
+
+        self._step += 1
+        eta_t = self.eta / math.sqrt(float(self._step))
+
+        # Zimmert & Seldin (2021) Section 4 Reduced-Variance IW estimator.
+        for idx in range(self._n_assets):
+            p_i = max(1e-12, self._probs[idx])
+            shift = 0.5 if p_i >= eta_t else 0.0
+            iw_loss = shift + ((avg_loss - shift) / p_i if idx == arm else 0.0)
+            self._cum_losses[idx] += iw_loss
+
+        self._probs = _solve_tsallis_half_simplex(self._cum_losses, eta_t)
+
+
+class AdaHedgeMetaPortfolio:
+    """Scale-free, parameter-free AdaHedge meta-allocator (de Rooij et al., JMLR 2014).
+
+    Combines ``K >= 2`` child :class:`PortfolioStrategy` experts by dynamically adapting
+    the Hedge learning rate ``eta_t = ln(K) / Delta_{t-1}`` using the cumulative mixability
+    gap ``Delta_t = sum_{s=1}^t (h_s - m_s)``. Unlike ``AdaNormalHedge``, AdaHedge is
+    strictly invariant to loss scale (never collapses to uniform ``1/K`` on small daily
+    equity return spreads) and optionally scores each child expert by its estimated
+    net-of-cost log-return via ``cost_bps_hint``.
+    """
+
+    def __init__(
+        self,
+        experts: Sequence[PortfolioStrategy],
+        *,
+        cost_bps_hint: float = 0.0,
+        cash_daily_return: float = 0.0,
+        name: str = "adahedge_meta",
+    ) -> None:
+        expert_tuple = tuple(experts)
+        if len(expert_tuple) < 2:
+            raise ValueError(
+                f"AdaHedgeMetaPortfolio requires >= 2 experts, got {len(expert_tuple)}."
+            )
+        if not math.isfinite(cost_bps_hint) or cost_bps_hint < 0.0:
+            raise ValueError(f"cost_bps_hint must be finite and >= 0, got {cost_bps_hint!r}.")
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
+
+        self.experts: tuple[PortfolioStrategy, ...] = expert_tuple
+        self.cost_bps_hint: float = float(cost_bps_hint)
+        self.cash_daily_return: float = float(cash_daily_return)
+        self._name = name
+
+        self._n_assets: int = 0
+        self._cum_losses: list[float] = []
+        self._delta: float = 0.0
+        self._expert_weights: list[float] = []
+        self._last_child_allocs: list[list[float]] = []
+        self._child_drifted: list[list[float] | None] = []
+        self._child_drifted_cash: list[float] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def expert_weights(self) -> list[float]:
+        """Current AdaHedge probability weights across child experts."""
+        return list(self._expert_weights)
+
+    def _compute_expert_weights(self) -> tuple[list[float], float | None]:
+        k = len(self.experts)
+        min_l = min(self._cum_losses)
+        if self._delta <= 1e-15:
+            # Exact eta = +inf limit (FTL over leaders).
+            leaders = [
+                idx for idx, loss in enumerate(self._cum_losses) if abs(loss - min_l) <= 1e-12
+            ]
+            share = 1.0 / float(len(leaders))
+            return [share if idx in leaders else 0.0 for idx in range(k)], None
+
+        eta_t = math.log(float(k)) / self._delta
+        unnorm = [
+            math.exp(max(-700.0, -eta_t * (loss - min_l))) for loss in self._cum_losses
+        ]
+        total = sum(unnorm)
+        weights = [u / total for u in unnorm] if total > 0.0 else [1.0 / float(k)] * k
+        return weights, eta_t
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        k = len(self.experts)
+        for expert in self.experts:
+            expert.reset(n_assets)
+        self._cum_losses = [0.0] * k
+        self._delta = 0.0
+        self._expert_weights = [1.0 / float(k)] * k
+        self._last_child_allocs = [[1.0 / float(n_assets)] * n_assets for _ in range(k)]
+        self._child_drifted = [None for _ in range(k)]
+        self._child_drifted_cash = [1.0] * k
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+
+        q_weights, _ = self._compute_expert_weights()
+        self._expert_weights = q_weights
+
+        child_allocs: list[list[float]] = []
+        blended = [0.0] * self._n_assets
+        for q_k, expert in zip(q_weights, self.experts, strict=True):
+            alloc = [max(0.0, float(w)) for w in expert.select_weights()]
+            child_allocs.append(alloc)
+            if q_k > 0.0:
+                for idx, w_i in enumerate(alloc):
+                    blended[idx] += q_k * w_i
+
+        self._last_child_allocs = child_allocs
+        total_w = sum(blended)
+        if total_w > 1.0:
+            blended = [w / total_w for w in blended]
+        return blended
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        q_weights, eta_t = self._compute_expert_weights()
+        cost_rate = self.cost_bps_hint / 10_000.0
+        losses: list[float] = []
+
+        for k_idx, (expert, alloc) in enumerate(
+            zip(self.experts, self._last_child_allocs, strict=True)
+        ):
+            cash_w = max(0.0, 1.0 - sum(alloc))
+            gross_ret = (
+                sum(map(operator.mul, alloc, rets)) + cash_w * self.cash_daily_return
+            )
+
+            prev_drift = self._child_drifted[k_idx]
+            if prev_drift is None:
+                turnover = 0.0
+            else:
+                asset_diff = sum(
+                    abs(w - dw) for w, dw in zip(alloc, prev_drift, strict=True)
+                )
+                turnover = 0.5 * (asset_diff + abs(cash_w - self._child_drifted_cash[k_idx]))
+            net_ret = (1.0 + gross_ret) * (1.0 - turnover * cost_rate) - 1.0
+            losses.append(-math.log(max(_MIN_PRICE_RELATIVE, 1.0 + net_ret)))
+
+            denom = 1.0 + gross_ret
+            if denom > _MIN_PRICE_RELATIVE:
+                self._child_drifted[k_idx] = [
+                    w * (1.0 + r) / denom for w, r in zip(alloc, rets, strict=True)
+                ]
+                self._child_drifted_cash[k_idx] = (
+                    cash_w * (1.0 + self.cash_daily_return) / denom
+                )
+            else:
+                self._child_drifted[k_idx] = [0.0] * self._n_assets
+                self._child_drifted_cash[k_idx] = 1.0
+
+            expert.update(rets)
+
+        # Exact AdaHedge mixability gap delta_t = h_t - m_t >= 0.
+        hedge_loss = sum(map(operator.mul, q_weights, losses))
+        min_loss = min(losses)
+        if eta_t is None:
+            mix_loss = min_loss
+        else:
+            mix_sum = sum(
+                q_k * math.exp(max(-700.0, -eta_t * (l_k - min_loss)))
+                for q_k, l_k in zip(q_weights, losses, strict=True)
+            )
+            mix_loss = min_loss - math.log(max(1e-300, mix_sum)) / eta_t
+
+        self._delta += max(0.0, hedge_loss - mix_loss)
+        for k_idx, l_k in enumerate(losses):
+            self._cum_losses[k_idx] += l_k
+        self._expert_weights, _ = self._compute_expert_weights()
