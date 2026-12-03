@@ -5,10 +5,21 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
 from src.data.json_functions import AlignedStockDataset
+from src.model.modern_ops import (
+    AdaHedgeMetaPortfolio,
+    DampedOnlineNewtonPortfolio,
+    LogBarrierFTRLPortfolio,
+    SoftBayesPortfolio,
+    TsallisINFPortfolio,
+)
+from src.model.overlays import (
+    AdaptiveConformalRiskPortfolio,
+    TurnoverRegularizedPortfolio,
+)
 from src.model.portfolio_oco import (
     EpsilonGreedyPortfolio,
     EqualWeightPortfolio,
@@ -100,9 +111,17 @@ def build_default_strategies(
     *,
     seed: int = 42,
     cost_bps: float = 0.0,
+    suite: Literal["all", "legacy"] = "all",
 ) -> list[tuple[str, PortfolioStrategy]]:
-    """Build the canonical portfolio strategy suite with output CSV filename keys."""
-    return [
+    """Build the canonical portfolio strategy suite with output CSV filename keys.
+
+    ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
+    the 7 v2 post-2019 OPS, bandit, overlay, and scale-free meta-allocator strategies.
+    """
+    if suite not in {"all", "legacy"}:
+        raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
+
+    legacy: list[tuple[str, PortfolioStrategy]] = [
         ("equal_weight", EqualWeightPortfolio(name="equal_weight")),
         ("ftl", FollowTheLeaderPortfolio(mode="best_asset", name="ftl_best_asset")),
         ("ftl_simplex", FollowTheLeaderPortfolio(mode="simplex", name="ftl_simplex_bcrp")),
@@ -216,6 +235,107 @@ def build_default_strategies(
             ),
         ),
     ]
+    if suite == "legacy":
+        return legacy
+
+    # Scale turnover regularization penalty gently with transaction cost regime.
+    kl_penalty = max(0.05, 0.008 * max(10.0, cost_bps))
+    v2_additions: list[tuple[str, PortfolioStrategy]] = [
+        (
+            "log_barrier_ftrl",
+            LogBarrierFTRLPortfolio(
+                eta=1.5,
+                optimism="multiplicative",
+                name="log_barrier_ftrl",
+            ),
+        ),
+        (
+            "soft_bayes",
+            SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="soft_bayes"),
+        ),
+        (
+            "damped_ons",
+            DampedOnlineNewtonPortfolio(beta=1.0, damping=1.0, name="damped_ons"),
+        ),
+        (
+            "turnover_reg_ftrl_opg",
+            TurnoverRegularizedPortfolio(
+                FTRLPredictorPortfolio(
+                    reg_func="FTRL_PROXIMAL",
+                    loss="huber",
+                    alpha=0.1,
+                    beta=1.0,
+                    l1=0.005,
+                    l2=0.5,
+                    huber_delta=0.05,
+                    allocation="softmax",
+                    temperature=10.0,
+                    name="ftrl_opg_inner",
+                ),
+                turnover_penalty=kl_penalty,
+                mode="l1_kl",
+                name="turnover_reg_ftrl_opg",
+            ),
+        ),
+        (
+            "aci_risk_eg",
+            AdaptiveConformalRiskPortfolio(
+                ExponentiatedGradientPortfolio(eta=0.5, name="eg_aci_inner"),
+                target_alpha=0.05,
+                var_budget=0.018,
+                max_weight=0.35,
+                cal_window=120,
+                min_cal_observations=20,
+                min_exposure=0.15,
+                exposure_deadband=0.05,
+                name="aci_risk_eg",
+            ),
+        ),
+        (
+            "tsallis_inf_bandit",
+            TsallisINFPortfolio(
+                eta=1.0,
+                return_clip=0.15,
+                min_hold_days=1,
+                seed=seed,
+                name="tsallis_inf_bandit",
+            ),
+        ),
+        (
+            "adahedge_meta",
+            AdaHedgeMetaPortfolio(
+                [
+                    ExponentiatedGradientPortfolio(eta=0.5, name="meta_eg"),
+                    LogBarrierFTRLPortfolio(
+                        eta=1.5,
+                        optimism="multiplicative",
+                        name="meta_lb_ftrl",
+                    ),
+                    SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="meta_soft_bayes"),
+                    TurnoverRegularizedPortfolio(
+                        FTRLPredictorPortfolio(
+                            reg_func="FTRL_PROXIMAL",
+                            loss="huber",
+                            alpha=0.1,
+                            beta=1.0,
+                            l1=0.005,
+                            l2=0.5,
+                            huber_delta=0.05,
+                            allocation="softmax",
+                            temperature=10.0,
+                            name="meta_ftrl_opg",
+                        ),
+                        turnover_penalty=kl_penalty,
+                        mode="l1_kl",
+                        name="meta_treg_ftrl",
+                    ),
+                ],
+                cost_bps_hint=cost_bps,
+                name="adahedge_meta",
+            ),
+        ),
+    ]
+    return legacy + v2_additions
 
 
 def _csv_filename_for(dataset_name: str, strategy_key: str) -> str:
@@ -234,6 +354,7 @@ def run_dataset_benchmark(
     cost_bps: float = 0.0,
     mc_trials: int = 500,
     seed: int = 42,
+    suite: Literal["all", "legacy"] = "all",
     data_dir: Path | str | None = None,
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
@@ -269,7 +390,7 @@ def run_dataset_benchmark(
     )
     mc_mean = sum(mc_returns) / float(len(mc_returns))
 
-    strategies = build_default_strategies(seed=seed, cost_bps=cost_bps)
+    strategies = build_default_strategies(seed=seed, cost_bps=cost_bps, suite=suite)
     results_by_key: dict[str, BacktestResult] = {}
     for key, strategy in strategies:
         results_by_key[key] = run_portfolio_backtest(strategy, dataset, cost_bps=cost_bps)
@@ -344,6 +465,7 @@ def run_benchmark_suite(
     cost_bps: float = 0.0,
     mc_trials: int = 500,
     seed: int = 42,
+    suite: Literal["all", "legacy"] = "all",
     data_dir: Path | str | None = None,
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
@@ -357,6 +479,7 @@ def run_benchmark_suite(
             cost_bps=cost_bps,
             mc_trials=mc_trials,
             seed=seed,
+            suite=suite,
             data_dir=data_dir,
             output_dir=output_dir,
             max_entries=max_entries,
@@ -369,6 +492,7 @@ def run_benchmark_suite(
         "cost_bps": cost_bps,
         "mc_trials": mc_trials,
         "seed": seed,
+        "suite": suite,
         "datasets": {report.dataset_name: report.to_dict() for report in reports},
     }
 

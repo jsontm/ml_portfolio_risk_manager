@@ -16,8 +16,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="portfolio-risk-manager",
         description=(
-            "Run strictly causal Online Convex Optimization (OCO) and bandit "
-            "portfolio benchmarks with risk controls and significance tests."
+            "Run strictly causal Online Convex Optimization (OCO), bandit, and conformal "
+            "portfolio benchmarks with risk controls and multiple-testing inference."
         ),
     )
     parser.add_argument(
@@ -27,10 +27,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Aligned stock universe to benchmark (default: all).",
     )
     parser.add_argument(
+        "--suite",
+        choices=["all", "legacy"],
+        default="all",
+        help="Strategy suite to run: 'all' (20 v2 strategies) or 'legacy' (13 v1 strategies).",
+    )
+    parser.add_argument(
         "--cost-bps",
         type=float,
         default=0.0,
         help="Transaction cost in basis points per 100%% one-way turnover (default: 0.0).",
+    )
+    parser.add_argument(
+        "--cost-sweep",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated list of cost bps presets (e.g., '0,10,25,50'). "
+            "Overrides --cost-bps and runs each cost regime sequentially."
+        ),
     )
     parser.add_argument(
         "--mc-trials",
@@ -91,18 +106,22 @@ def _format_num(value: float | None, decimals: int = 2) -> str:
 def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) -> str:
     lines: list[str] = []
     for ds_name, ds_data in summary["datasets"].items():
+        n_eff = None
+        if ds_data["strategies"]:
+            n_eff = ds_data["strategies"][0].get("effective_trials")
+        neff_str = f" | N_eff={n_eff:.2f}" if isinstance(n_eff, (int, float)) else ""
         header = (
             f"=== Dataset: {ds_name} "
             f"({len(ds_data['tickers'])} stocks | {ds_data['start_date']} -> {ds_data['end_date']} "
-            f"| {ds_data['n_periods']} days | cost={ds_data['cost_bps']:.1f} bps "
-            f"| MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
+            f"| {ds_data['n_periods']} days | cost={ds_data['cost_bps']:.1f} bps"
+            f"{neff_str} | MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
         )
         lines.append(header)
         lines.append(
             f"{'Strategy':<28} {'CumRet':>8} {'CAGR':>8} {'Vol':>7} {'Sharpe':>6} "
-            f"{'MaxDD':>7} {'Turn':>6} {'p(EW)':>7} {'p(MC)':>7}"
+            f"{'DSR':>6} {'MaxDD':>7} {'Turn':>6} {'pHAC':>7} {'qBH':>7} {'p(MC)':>7}"
         )
-        lines.append("-" * 96)
+        lines.append("-" * 112)
         for strat in ds_data["strategies"]:
             lines.append(
                 f"{strat['strategy_name']:<28} "
@@ -110,15 +129,32 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
                 f"{_format_pct(strat['cagr']):>8} "
                 f"{strat['annualized_volatility'] * 100.0:6.2f}% "
                 f"{_format_num(strat['sharpe_ratio']):>6} "
+                f"{_format_num(strat.get('deflated_sharpe_ratio'), 2):>6} "
                 f"{strat['max_drawdown'] * 100.0:6.2f}% "
                 f"{strat['mean_daily_turnover'] * 100.0:5.2f}% "
-                f"{_format_num(strat['paired_p_value_vs_ew'], 3):>7} "
+                f"{_format_num(strat.get('newey_west_p_value_vs_ew'), 3):>7} "
+                f"{_format_num(strat.get('bh_q_value_vs_ew'), 3):>7} "
                 f"{_format_num(strat['mc_random_p_value'], 3):>7}"
             )
         lines.append("")
     if output_dir is not None:
         lines.append(f"Summary JSON written to: {output_dir / 'summary_report.json'}")
     return "\n".join(lines)
+
+
+def _parse_cost_sweep(raw: str) -> list[float]:
+    values: list[float] = []
+    for item in raw.split(","):
+        text = item.strip()
+        if not text:
+            continue
+        val = float(text)
+        if val < 0.0:
+            raise ValueError(f"Cost bps values must be >= 0, got {val!r}.")
+        values.append(val)
+    if not values:
+        raise ValueError("--cost-sweep must contain at least one non-negative number.")
+    return values
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -134,11 +170,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-entries must be >= 2.")
 
     dataset_names = list(DATASETS.keys()) if args.dataset == "all" else [args.dataset]
+
+    if args.cost_sweep is not None:
+        try:
+            bps_list = _parse_cost_sweep(args.cost_sweep)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        sweep_payload: dict[str, Any] = {
+            "cost_sweep_bps": bps_list,
+            "suite": args.suite,
+            "runs": {},
+        }
+        for bps in bps_list:
+            sub_dir = args.output_dir / f"bps_{bps:g}"
+            run_summary = run_benchmark_suite(
+                dataset_names,
+                cost_bps=bps,
+                mc_trials=args.mc_trials,
+                seed=args.seed,
+                suite=args.suite,
+                data_dir=args.data_dir,
+                output_dir=sub_dir,
+                max_entries=args.max_entries,
+                write_outputs=not args.no_write,
+            )
+            sweep_payload["runs"][f"{bps:g}"] = run_summary
+            if not args.emit_json:
+                print(_format_table(run_summary, output_dir=None if args.no_write else sub_dir))
+
+        if args.emit_json:
+            print(json.dumps(sweep_payload, indent=2))
+        return 0
+
     summary = run_benchmark_suite(
         dataset_names,
         cost_bps=args.cost_bps,
         mc_trials=args.mc_trials,
         seed=args.seed,
+        suite=args.suite,
         data_dir=args.data_dir,
         output_dir=args.output_dir,
         max_entries=args.max_entries,

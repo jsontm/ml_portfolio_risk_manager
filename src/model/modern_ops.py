@@ -14,6 +14,7 @@ from typing import Literal
 
 from src.model.portfolio_oco import (
     _MIN_PRICE_RELATIVE,
+    PortfolioStrategy,
     _validate_asset_returns,
     project_simplex,
 )
@@ -627,3 +628,166 @@ class TsallisINFPortfolio:
             self._cum_losses[idx] += iw_loss
 
         self._probs = _solve_tsallis_half_simplex(self._cum_losses, eta_t)
+
+
+class AdaHedgeMetaPortfolio:
+    """Scale-free, parameter-free AdaHedge meta-allocator (de Rooij et al., JMLR 2014).
+
+    Combines ``K >= 2`` child :class:`PortfolioStrategy` experts by dynamically adapting
+    the Hedge learning rate ``eta_t = ln(K) / Delta_{t-1}`` using the cumulative mixability
+    gap ``Delta_t = sum_{s=1}^t (h_s - m_s)``. Unlike ``AdaNormalHedge``, AdaHedge is
+    strictly invariant to loss scale (never collapses to uniform ``1/K`` on small daily
+    equity return spreads) and optionally scores each child expert by its estimated
+    net-of-cost log-return via ``cost_bps_hint``.
+    """
+
+    def __init__(
+        self,
+        experts: Sequence[PortfolioStrategy],
+        *,
+        cost_bps_hint: float = 0.0,
+        cash_daily_return: float = 0.0,
+        name: str = "adahedge_meta",
+    ) -> None:
+        expert_tuple = tuple(experts)
+        if len(expert_tuple) < 2:
+            raise ValueError(
+                f"AdaHedgeMetaPortfolio requires >= 2 experts, got {len(expert_tuple)}."
+            )
+        if not math.isfinite(cost_bps_hint) or cost_bps_hint < 0.0:
+            raise ValueError(f"cost_bps_hint must be finite and >= 0, got {cost_bps_hint!r}.")
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
+
+        self.experts: tuple[PortfolioStrategy, ...] = expert_tuple
+        self.cost_bps_hint: float = float(cost_bps_hint)
+        self.cash_daily_return: float = float(cash_daily_return)
+        self._name = name
+
+        self._n_assets: int = 0
+        self._cum_losses: list[float] = []
+        self._delta: float = 0.0
+        self._expert_weights: list[float] = []
+        self._last_child_allocs: list[list[float]] = []
+        self._child_drifted: list[list[float] | None] = []
+        self._child_drifted_cash: list[float] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def expert_weights(self) -> list[float]:
+        """Current AdaHedge probability weights across child experts."""
+        return list(self._expert_weights)
+
+    def _compute_expert_weights(self) -> tuple[list[float], float | None]:
+        k = len(self.experts)
+        min_l = min(self._cum_losses)
+        if self._delta <= 1e-15:
+            # Exact eta = +inf limit (FTL over leaders).
+            leaders = [
+                idx for idx, loss in enumerate(self._cum_losses) if abs(loss - min_l) <= 1e-12
+            ]
+            share = 1.0 / float(len(leaders))
+            return [share if idx in leaders else 0.0 for idx in range(k)], None
+
+        eta_t = math.log(float(k)) / self._delta
+        unnorm = [
+            math.exp(max(-700.0, -eta_t * (loss - min_l))) for loss in self._cum_losses
+        ]
+        total = sum(unnorm)
+        weights = [u / total for u in unnorm] if total > 0.0 else [1.0 / float(k)] * k
+        return weights, eta_t
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        k = len(self.experts)
+        for expert in self.experts:
+            expert.reset(n_assets)
+        self._cum_losses = [0.0] * k
+        self._delta = 0.0
+        self._expert_weights = [1.0 / float(k)] * k
+        self._last_child_allocs = [[1.0 / float(n_assets)] * n_assets for _ in range(k)]
+        self._child_drifted = [None for _ in range(k)]
+        self._child_drifted_cash = [1.0] * k
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+
+        q_weights, _ = self._compute_expert_weights()
+        self._expert_weights = q_weights
+
+        child_allocs: list[list[float]] = []
+        blended = [0.0] * self._n_assets
+        for q_k, expert in zip(q_weights, self.experts, strict=True):
+            alloc = [max(0.0, float(w)) for w in expert.select_weights()]
+            child_allocs.append(alloc)
+            if q_k > 0.0:
+                for idx, w_i in enumerate(alloc):
+                    blended[idx] += q_k * w_i
+
+        self._last_child_allocs = child_allocs
+        total_w = sum(blended)
+        if total_w > 1.0:
+            blended = [w / total_w for w in blended]
+        return blended
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        q_weights, eta_t = self._compute_expert_weights()
+        cost_rate = self.cost_bps_hint / 10_000.0
+        losses: list[float] = []
+
+        for k_idx, (expert, alloc) in enumerate(
+            zip(self.experts, self._last_child_allocs, strict=True)
+        ):
+            cash_w = max(0.0, 1.0 - sum(alloc))
+            gross_ret = (
+                sum(map(operator.mul, alloc, rets)) + cash_w * self.cash_daily_return
+            )
+
+            prev_drift = self._child_drifted[k_idx]
+            if prev_drift is None:
+                turnover = 0.0
+            else:
+                asset_diff = sum(
+                    abs(w - dw) for w, dw in zip(alloc, prev_drift, strict=True)
+                )
+                turnover = 0.5 * (asset_diff + abs(cash_w - self._child_drifted_cash[k_idx]))
+            net_ret = (1.0 + gross_ret) * (1.0 - turnover * cost_rate) - 1.0
+            losses.append(-math.log(max(_MIN_PRICE_RELATIVE, 1.0 + net_ret)))
+
+            denom = 1.0 + gross_ret
+            if denom > _MIN_PRICE_RELATIVE:
+                self._child_drifted[k_idx] = [
+                    w * (1.0 + r) / denom for w, r in zip(alloc, rets, strict=True)
+                ]
+                self._child_drifted_cash[k_idx] = (
+                    cash_w * (1.0 + self.cash_daily_return) / denom
+                )
+            else:
+                self._child_drifted[k_idx] = [0.0] * self._n_assets
+                self._child_drifted_cash[k_idx] = 1.0
+
+            expert.update(rets)
+
+        # Exact AdaHedge mixability gap delta_t = h_t - m_t >= 0.
+        hedge_loss = sum(map(operator.mul, q_weights, losses))
+        min_loss = min(losses)
+        if eta_t is None:
+            mix_loss = min_loss
+        else:
+            mix_sum = sum(
+                q_k * math.exp(max(-700.0, -eta_t * (l_k - min_loss)))
+                for q_k, l_k in zip(q_weights, losses, strict=True)
+            )
+            mix_loss = min_loss - math.log(max(1e-300, mix_sum)) / eta_t
+
+        self._delta += max(0.0, hedge_loss - mix_loss)
+        for k_idx, l_k in enumerate(losses):
+            self._cum_losses[k_idx] += l_k
+        self._expert_weights, _ = self._compute_expert_weights()

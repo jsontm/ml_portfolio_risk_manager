@@ -100,3 +100,41 @@ def test_cli_json_mode_and_summary_output(
     summary_file = tmp_path / "summary_report.json"
     assert summary_file.is_file()
     assert json.loads(summary_file.read_text(encoding="utf-8")) == payload
+
+    # Verify v2 strategies and multiple-testing metrics are present in default suite="all".
+    assert {
+        "log_barrier_ftrl",
+        "soft_bayes",
+        "damped_ons",
+        "turnover_reg_ftrl_opg",
+        "aci_risk_eg",
+        "tsallis_inf_bandit",
+        "adahedge_meta",
+    }.issubset(strategy_names)
+    for strat in inc["strategies"]:
+        assert strat["deflated_sharpe_ratio"] is not None
+        assert strat["effective_trials"] is not None
+
+    # Verify --suite legacy preserves the exact 13 v1 strategies and --cost-sweep works.
+    exit_sweep = cli_main(
+        [
+            "--dataset",
+            "increasing",
+            "--suite",
+            "legacy",
+            "--cost-sweep",
+            "0,25",
+            "--mc-trials",
+            "20",
+            "--max-entries",
+            "40",
+            "--no-write",
+            "--json",
+        ]
+    )
+    assert exit_sweep == 0
+    sweep_out = json.loads(capsys.readouterr().out)
+    assert sweep_out["cost_sweep_bps"] == [0.0, 25.0]
+    assert len(sweep_out["runs"]["0"]["datasets"]["increasing"]["strategies"]) == 13
+    assert len(sweep_out["runs"]["25"]["datasets"]["increasing"]["strategies"]) == 13
+

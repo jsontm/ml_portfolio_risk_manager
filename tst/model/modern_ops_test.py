@@ -10,6 +10,7 @@ import pytest
 
 from src.data.synthetic import generate_regime_stress_dataset
 from src.model.modern_ops import (
+    AdaHedgeMetaPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
     SoftBayesPortfolio,
@@ -138,5 +139,94 @@ def test_tsallis_half_simplex_kkt_and_bandit_convergence() -> None:
         TsallisINFPortfolio(min_hold_days=5, seed=42), ds, cost_bps=10.0
     )
     assert sum(res_hold5.turnovers) < 0.35 * sum(res_daily.turnovers)
+
+
+class _ConstAssetStrategy:
+    """Test helper investing 100% in a fixed asset or oscillating between two assets."""
+
+    def __init__(self, arm: int, *, flip: bool = False, name: str = "const") -> None:
+        self._arm = arm
+        self._flip = flip
+        self._name = name
+        self._n = 0
+        self._t = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        self._n = n_assets
+        self._t = 0
+
+    def select_weights(self) -> list[float]:
+        idx = (self._t % 2) if self._flip else self._arm
+        return [1.0 if i == idx else 0.0 for i in range(self._n)]
+
+    def update(self, asset_returns: object) -> None:
+        self._t += 1
+
+
+def test_adahedge_scale_invariance_cost_awareness_and_causality() -> None:
+    # 1. Scale invariance: multiplying log-returns by 0.01x vs 1.0x produces nearly identical
+    #    expert weights (unlike AdaNormalHedge which collapses to 1/K on small daily returns!).
+    meta_small = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        cost_bps_hint=0.0,
+    )
+    meta_large = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        cost_bps_hint=0.0,
+    )
+    meta_small.reset(2)
+    meta_large.reset(2)
+
+    base_log_rets = [
+        (0.002, -0.001),
+        (-0.0005, 0.0002),
+        (0.0018, -0.0004),
+        (0.0012, 0.0001),
+        (-0.0003, 0.0005),
+        (0.0025, -0.0008),
+    ] * 15
+
+    for lr0, lr1 in base_log_rets:
+        _ = meta_small.select_weights()
+        _ = meta_large.select_weights()
+        meta_small.update([math.expm1(lr0), math.expm1(lr1)])
+        meta_large.update([math.expm1(10.0 * lr0), math.expm1(10.0 * lr1)])
+
+    # Exact scale invariance in log-loss space!
+    assert meta_small.expert_weights[0] == pytest.approx(meta_large.expert_weights[0], abs=1e-9)
+    assert meta_small.expert_weights[0] > 0.85
+
+    # 2. Cost-aware scoring penalizes a high-turnover flipper vs a calm holder under 50 bps.
+    meta_cost = AdaHedgeMetaPortfolio(
+        [
+            _ConstAssetStrategy(0, flip=False, name="calm"),
+            _ConstAssetStrategy(0, flip=True, name="flipper"),
+        ],
+        cost_bps_hint=50.0,
+    )
+    meta_cost.reset(2)
+    for _ in range(40):
+        _ = meta_cost.select_weights()
+        meta_cost.update([0.002, 0.002])  # Identical gross return, flipper pays 50 bps/day!
+    assert meta_cost.expert_weights[0] > 0.90
+
+    # 3. Causality check on full synthetic regime stress dataset.
+    ds = generate_regime_stress_dataset(seed=42, n_assets=6)
+    meta = AdaHedgeMetaPortfolio(
+        [LogBarrierFTRLPortfolio(eta=1.5), SoftBayesPortfolio(eta=0.5)],
+        cost_bps_hint=10.0,
+    )
+    res_a = run_portfolio_backtest(meta, ds, cost_bps=10.0)
+    t0 = 100
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_b = run_portfolio_backtest(meta, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0)
+    assert res_a.weights_history[: t0 + 1] == res_b.weights_history[: t0 + 1]
+
 
 
