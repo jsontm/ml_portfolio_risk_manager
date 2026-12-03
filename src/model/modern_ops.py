@@ -7,12 +7,14 @@ Python 3.10+ standard library only (zero external runtime dependencies).
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Sequence
 from typing import Literal
 
 from src.model.portfolio_oco import (
     _MIN_PRICE_RELATIVE,
     _validate_asset_returns,
+    project_simplex,
 )
 
 
@@ -202,3 +204,255 @@ class LogBarrierFTRLPortfolio:
             effective_grad = self._cum_grad
 
         self._weights = _solve_log_barrier_simplex(effective_grad, numerators)
+
+
+class SoftBayesPortfolio:
+    """Soft-Bayes Online Portfolio Selection (Orseau, Lattimore & Legg, ALT 2017).
+
+    Pure ``O(d)``-per-round fast-rate universal log-loss update interpolating between
+    previous weights and Bayesian posterior wealth weights:
+        ``w_{t+1, i} = (1 - eta_t) * w_{t, i} + eta_t * w_{t, i} * x_{t, i} / (w_t^T x_t)``.
+    """
+
+    def __init__(
+        self,
+        eta: float = 0.5,
+        *,
+        adaptive_lr: bool = True,
+        name: str = "soft_bayes",
+    ) -> None:
+        if not math.isfinite(eta) or not (0.0 < eta <= 1.0):
+            raise ValueError(f"eta must be in (0, 1], got {eta!r}.")
+        self.eta: float = float(eta)
+        self.adaptive_lr: bool = adaptive_lr
+        self._name = name
+        self._n_assets: int = 0
+        self._weights: list[float] = []
+        self._step: int = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        self._step = 0
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(w * rel for w, rel in zip(self._weights, x_t, strict=True)),
+        )
+        self._step += 1
+        if self.adaptive_lr:
+            eta_t = min(1.0, self.eta * math.sqrt(float(self._n_assets) / float(self._step)))
+        else:
+            eta_t = self.eta
+
+        one_minus = 1.0 - eta_t
+        updated = [
+            one_minus * w + eta_t * (w * rel / portfolio_rel)
+            for w, rel in zip(self._weights, x_t, strict=True)
+        ]
+        total = sum(updated)
+        self._weights = [w / total for w in updated] if total > 0.0 else [
+            1.0 / float(self._n_assets)
+        ] * self._n_assets
+
+
+def _matvec(mat: Sequence[Sequence[float]], vec: Sequence[float]) -> list[float]:
+    mul = operator.mul
+    return [sum(map(mul, row, vec)) for row in mat]
+
+
+def _project_mahalanobis_simplex(
+    y: Sequence[float],
+    mat_a: Sequence[Sequence[float]],
+    warm_start: Sequence[float],
+    *,
+    lipschitz_bound: float,
+    max_iter: int = 40,
+    tol: float = 1e-8,
+) -> list[float]:
+    """Solve ``argmin_{w in Delta_d} 0.5 * (w - y)^T A (w - y)`` via warm-started FISTA."""
+    if min(y) >= 0.0 and abs(sum(y) - 1.0) <= 1e-11:
+        s_y = sum(y)
+        return [yi / s_y for yi in y]
+
+    step = 1.0 / max(1e-12, lipschitz_bound)
+    d = len(y)
+    inv_d = 1.0 / float(d)
+    w = list(warm_start)
+    z = list(warm_start)
+    t_fista = 1.0
+    ay = _matvec(mat_a, y)
+    mul = operator.mul
+    sub = operator.sub
+
+    for _ in range(max_iter):
+        az = _matvec(mat_a, z)
+        grad = list(map(sub, az, ay))
+
+        # KKT duality gap on the simplex: max_i <grad, z - e_i> = <grad, z> - min_i grad_i.
+        if sum(map(mul, grad, z)) - min(grad) <= tol:
+            w = z
+            break
+
+        # Project gradient onto simplex tangent plane (invariant under project_simplex,
+        # eliminates normal-direction numerical noise).
+        mean_g = sum(grad) * inv_d
+        cand = [zi - step * (gi - mean_g) for zi, gi in zip(z, grad, strict=True)]
+        w_next = project_simplex(cand, z=1.0)
+
+        # Adaptive restart if momentum opposes descent direction.
+        if sum((zi - wn) * (wn - wi) for zi, wn, wi in zip(z, w_next, w, strict=True)) > 0.0:
+            t_fista = 1.0
+            z = list(w_next)
+        else:
+            t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_fista * t_fista))
+            mom = (t_fista - 1.0) / t_next
+            z = [wn + mom * (wn - wi) for wn, wi in zip(w_next, w, strict=True)]
+            t_fista = t_next
+        w = w_next
+
+    return w
+
+
+class DampedOnlineNewtonPortfolio:
+    """Curvature-adaptive Damped Online Newton Step (Hazan et al. 2007; Mhammedi & Rakhlin 2022).
+
+    Maintains ``A_t = damping * I + sum_{s=1}^t g_s g_s^T`` and its exact inverse ``A_t^{-1}``
+    in ``O(d^2)`` per round via Sherman-Morrison rank-1 updates, followed by warm-started
+    FISTA Mahalanobis simplex projection using the exact simplex tangent-space smoothness
+    bound ``L_tan = damping + sum_{s=1}^t ||g_s - mean(g_s) 1||_2^2``.
+    """
+
+    def __init__(
+        self,
+        beta: float = 1.0,
+        *,
+        damping: float = 1.0,
+        max_proj_iter: int = 40,
+        proj_tol: float = 1e-8,
+        name: str = "damped_ons",
+    ) -> None:
+        if not math.isfinite(beta) or beta <= 0.0:
+            raise ValueError(f"beta must be finite and > 0, got {beta!r}.")
+        if not math.isfinite(damping) or damping <= 0.0:
+            raise ValueError(f"damping must be finite and > 0, got {damping!r}.")
+        if max_proj_iter < 1:
+            raise ValueError(f"max_proj_iter must be >= 1, got {max_proj_iter!r}.")
+        if not math.isfinite(proj_tol) or proj_tol <= 0.0:
+            raise ValueError(f"proj_tol must be finite and > 0, got {proj_tol!r}.")
+
+        self.beta: float = float(beta)
+        self.damping: float = float(damping)
+        self.max_proj_iter: int = max_proj_iter
+        self.proj_tol: float = float(proj_tol)
+        self._name = name
+
+        self._n_assets: int = 0
+        self._weights: list[float] = []
+        self._mat_a: list[list[float]] = []
+        self._mat_a_inv: list[list[float]] = []
+        self._tangent_lipschitz: float = 0.0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        self._mat_a = [
+            [self.damping if i == j else 0.0 for j in range(n_assets)]
+            for i in range(n_assets)
+        ]
+        inv_damp = 1.0 / self.damping
+        self._mat_a_inv = [
+            [inv_damp if i == j else 0.0 for j in range(n_assets)]
+            for i in range(n_assets)
+        ]
+        self._tangent_lipschitz = self.damping
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(map(operator.mul, self._weights, x_t)),
+        )
+        inv_rel = -1.0 / portfolio_rel
+        grad = [rel * inv_rel for rel in x_t]
+
+        # Exact O(d^2) rank-1 update to A_t and Sherman-Morrison update to A_t^{-1}.
+        u = _matvec(self._mat_a_inv, grad)
+        denom = 1.0 + sum(map(operator.mul, grad, u))
+        inv_denom = 1.0 / max(1e-15, denom)
+
+        d = self._n_assets
+        mat_a = self._mat_a
+        mat_inv = self._mat_a_inv
+        for i in range(d):
+            gi = grad[i]
+            ui = u[i]
+            ui_scaled = ui * inv_denom
+            row_a = mat_a[i]
+            row_inv = mat_inv[i]
+            for j in range(i, d):
+                new_a = row_a[j] + gi * grad[j]
+                row_a[j] = new_a
+                mat_a[j][i] = new_a
+
+                new_inv = row_inv[j] - ui_scaled * u[j]
+                row_inv[j] = new_inv
+                mat_inv[j][i] = new_inv
+
+        # Exact simplex tangent-space smoothness upper bound (orthogonal to 1_d).
+        mean_g = sum(grad) / float(d)
+        self._tangent_lipschitz += sum((g - mean_g) ** 2 for g in grad)
+
+        # Unconstrained Newton step y = w_t - (1 / beta) * A_t^{-1} g_t.
+        newton_dir = _matvec(mat_inv, grad)
+        inv_beta = 1.0 / self.beta
+        y = [w - inv_beta * nd for w, nd in zip(self._weights, newton_dir, strict=True)]
+
+        # Exact closed-form Mahalanobis projection onto {1^T w = 1}:
+        # w_eq = y - ((sum(y) - 1) / (1^T A_t^{-1} 1)) * A_t^{-1} 1.
+        # Whenever w_eq >= 0, it is the exact KKT simplex projection in zero FISTA iterations.
+        inv_ones = [sum(row) for row in mat_inv]
+        denom_ones = sum(inv_ones)
+        if denom_ones > 1e-15:
+            lam_eq = (sum(y) - 1.0) / denom_ones
+            w_eq = [yi - lam_eq * io for yi, io in zip(y, inv_ones, strict=True)]
+            if min(w_eq) >= -1e-12:
+                w_pos = [max(0.0, wi) for wi in w_eq]
+                total = sum(w_pos)
+                self._weights = [wi / total for wi in w_pos]
+                return
+
+        self._weights = _project_mahalanobis_simplex(
+            y,
+            mat_a,
+            self._weights,
+            lipschitz_bound=self._tangent_lipschitz,
+            max_iter=self.max_proj_iter,
+            tol=self.proj_tol,
+        )
