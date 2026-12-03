@@ -186,6 +186,7 @@ class BacktestResult:
     cumulative_gross_returns: tuple[float, ...]
     cumulative_net_returns: tuple[float, ...]
     chosen_assets: tuple[int, ...]
+    risk_free_returns: tuple[float, ...] | None = None
 
 
 def run_portfolio_backtest(
@@ -193,23 +194,27 @@ def run_portfolio_backtest(
     dataset: AlignedStockDataset,
     *,
     cost_bps: float = 0.0,
-    cash_daily_return: float = 0.0,
+    cash_daily_return: float | None = None,
 ) -> BacktestResult:
     """Execute a strictly causal portfolio backtest with drifted one-way turnover accounting.
 
     One-way turnover on rebalance day ``t >= 1`` is:
         ``0.5 * (sum_i |w_{t, i} - w_drifted_{t-1, i}| + |c_t - c_drifted_{t-1}|)``
     bounded in ``[0, 1]``, with proportional transaction cost ``turnover * cost_bps / 10_000``.
+
+    Cash sleeve yield on day ``t`` uses explicit ``cash_daily_return`` if provided,
+    otherwise ``dataset.risk_free_returns[t]`` when present, else ``0.0``.
     """
     if not math.isfinite(cost_bps) or cost_bps < 0.0:
         raise ValueError(f"cost_bps must be finite and >= 0, got {cost_bps!r}.")
-    if not math.isfinite(cash_daily_return):
+    if cash_daily_return is not None and not math.isfinite(cash_daily_return):
         raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
 
     n_assets = dataset.n_assets
     cost_rate = cost_bps / 10_000.0
     strategy.reset(n_assets)
 
+    rf_series = dataset.risk_free_returns
     weights_history: list[tuple[float, ...]] = []
     cash_weights: list[float] = []
     gross_returns: list[float] = []
@@ -225,7 +230,13 @@ def run_portfolio_backtest(
     drifted_w: list[float] | None = None
     drifted_cash = 1.0
 
-    for row in dataset.return_matrix:
+    for step_idx, row in enumerate(dataset.return_matrix):
+        day_cash_ret = (
+            float(cash_daily_return)
+            if cash_daily_return is not None
+            else (rf_series[step_idx] if rf_series is not None else 0.0)
+        )
+
         # 1. Decision strictly before observing day t returns.
         raw_weights = strategy.select_weights()
         if len(raw_weights) != n_assets:
@@ -261,7 +272,7 @@ def run_portfolio_backtest(
         # 3. Realized gross and net portfolio return.
         gross_ret = (
             sum(w * r for w, r in zip(weights, row, strict=True))
-            + cash_w * cash_daily_return
+            + cash_w * day_cash_ret
         )
         net_ret = (1.0 + gross_ret) * (1.0 - tx_cost) - 1.0
 
@@ -272,7 +283,7 @@ def run_portfolio_backtest(
         denom = 1.0 + gross_ret
         if denom > _MIN_WEALTH:
             drifted_w = [w * (1.0 + r) / denom for w, r in zip(weights, row, strict=True)]
-            drifted_cash = cash_w * (1.0 + cash_daily_return) / denom
+            drifted_cash = cash_w * (1.0 + day_cash_ret) / denom
         else:
             drifted_w = [0.0] * n_assets
             drifted_cash = 1.0
@@ -304,6 +315,7 @@ def run_portfolio_backtest(
         cumulative_gross_returns=tuple(cum_gross),
         cumulative_net_returns=tuple(cum_net),
         chosen_assets=tuple(chosen_assets),
+        risk_free_returns=rf_series,
     )
 
 
@@ -360,6 +372,7 @@ def compute_portfolio_metrics(
     mc_random_cum_returns: Sequence[float] | None = None,
     trading_days: int = 252,
     risk_free_annual: float = 0.0,
+    risk_free_returns: Sequence[float] | None = None,
 ) -> PortfolioMetrics:
     """Compute risk-adjusted performance, tail risk, turnover, regret, and p-values.
 
@@ -380,18 +393,36 @@ def compute_portfolio_metrics(
     final_wealth = 1.0 + cum_net
     cagr = (final_wealth ** (float(trading_days) / float(n)) - 1.0) if final_wealth > 0.0 else -1.0
 
+    resolved_rf: Sequence[float] | None = risk_free_returns
+    if resolved_rf is None and dataset is not None and dataset.risk_free_returns is not None:
+        resolved_rf = dataset.risk_free_returns
+    if resolved_rf is None and result.risk_free_returns is not None:
+        resolved_rf = result.risk_free_returns
+
+    if resolved_rf is not None:
+        if len(resolved_rf) != n:
+            raise ValueError(
+                f"risk_free_returns length ({len(resolved_rf)}) must match n_periods ({n})."
+            )
+        excess_daily = [r - float(rf) for r, rf in zip(net_rets, resolved_rf, strict=True)]
+    else:
+        rf_daily = risk_free_annual / float(trading_days)
+        excess_daily = [r - rf_daily for r in net_rets]
+
     mean_daily = sum(net_rets) / float(n)
-    rf_daily = risk_free_annual / float(trading_days)
-    excess_daily = [r - rf_daily for r in net_rets]
     mean_excess = sum(excess_daily) / float(n)
 
     if n >= 2:
         var_daily = sum((r - mean_daily) ** 2 for r in net_rets) / float(n - 1)
         std_daily = math.sqrt(max(0.0, var_daily))
+        var_excess = sum((ex - mean_excess) ** 2 for ex in excess_daily) / float(n - 1)
+        std_excess = math.sqrt(max(0.0, var_excess))
     else:
         std_daily = 0.0
+        std_excess = 0.0
     ann_vol = std_daily * math.sqrt(float(trading_days))
-    sharpe = (mean_excess * float(trading_days)) / ann_vol if ann_vol > 1e-12 else 0.0
+    ann_excess_vol = std_excess * math.sqrt(float(trading_days))
+    sharpe = (mean_excess * float(trading_days)) / ann_excess_vol if ann_excess_vol > 1e-12 else 0.0
 
     downside_sq = [min(0.0, ex) ** 2 for ex in excess_daily]
     downside_dev = math.sqrt(sum(downside_sq) / float(n)) * math.sqrt(float(trading_days))

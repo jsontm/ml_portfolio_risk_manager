@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from src.data.api_calls import DEFAULT_DATA_DIR, JSON_REQUEST
 
@@ -230,6 +231,17 @@ class AlignedStockDataset:
     return_matrix: tuple[tuple[float, ...], ...]
     anomalies: tuple[PriceAnomaly, ...]
     uses_adjusted_close: dict[str, bool]
+    risk_free_returns: tuple[float, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.risk_free_returns is not None:
+            if len(self.risk_free_returns) != len(self.dates):
+                raise ValueError(
+                    f"risk_free_returns length ({len(self.risk_free_returns)}) must match "
+                    f"dates length ({len(self.dates)})."
+                )
+            if any(not math.isfinite(rf) for rf in self.risk_free_returns):
+                raise ValueError("risk_free_returns must contain only finite values.")
 
     @property
     def n_assets(self) -> int:
@@ -343,4 +355,189 @@ class AlignedStockDataset:
             return_matrix=return_matrix,
             anomalies=tuple(all_anomalies),
             uses_adjusted_close=uses_adjusted_map,
+        )
+
+    @classmethod
+    def from_adjusted_csv(
+        cls,
+        csv_path: Path | str,
+        *,
+        tickers: Sequence[str] | None = None,
+        date_column: str = "date",
+        risk_free_column: str | None = None,
+        risk_free_mode: Literal["daily_return", "annual_pct", "price"] = "daily_return",
+        trading_days: int = 252,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        max_entries: int | None = None,
+        anomaly_threshold: float = ANOMALY_RETURN_THRESHOLD,
+    ) -> AlignedStockDataset:
+        """Load a multi-column dividend-/split-adjusted close CSV with optional risk-free series.
+
+        Expected format: header row containing ``date_column`` (default ``"date"``) in
+        ``YYYY-MM-DD`` format plus one column per ticker (and optional ``risk_free_column``).
+        """
+        if max_entries is not None and max_entries < 2:
+            raise ValueError(f"max_entries must be at least 2 when specified, got {max_entries}.")
+        if risk_free_mode not in {"daily_return", "annual_pct", "price"}:
+            raise ValueError(
+                "risk_free_mode must be 'daily_return', 'annual_pct', or 'price', "
+                f"got {risk_free_mode!r}."
+            )
+        if trading_days < 1:
+            raise ValueError(f"trading_days must be >= 1, got {trading_days!r}.")
+
+        path = Path(csv_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Adjusted CSV dataset not found: {path}")
+
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None:
+                raise ValueError(f"CSV file {path} is empty or missing a header row.")
+
+            fieldnames = [col.strip() for col in reader.fieldnames]
+            if date_column not in fieldnames:
+                raise ValueError(
+                    f"CSV file {path} missing date column {date_column!r}; found {fieldnames!r}."
+                )
+            if risk_free_column is not None and risk_free_column not in fieldnames:
+                raise ValueError(
+                    f"CSV file {path} missing risk_free_column {risk_free_column!r}; "
+                    f"found {fieldnames!r}."
+                )
+
+            excluded = {date_column}
+            if risk_free_column is not None:
+                excluded.add(risk_free_column)
+
+            if tickers is None:
+                selected_cols = [col for col in fieldnames if col not in excluded]
+            else:
+                selected_cols = [t.strip() for t in tickers]
+                missing = [col for col in selected_cols if col not in fieldnames]
+                if missing:
+                    raise ValueError(f"Tickers {missing!r} not found in CSV header {fieldnames!r}.")
+
+            if not selected_cols:
+                raise ValueError(f"No asset columns selected from CSV file {path}.")
+            normalized_tickers = tuple(col.upper() for col in selected_cols)
+            if len(set(normalized_tickers)) != len(normalized_tickers):
+                raise ValueError(f"Duplicate tickers in selection: {selected_cols!r}.")
+
+            raw_rows: dict[str, dict[str, str]] = {}
+            for row in reader:
+                date_val = (row.get(date_column) or "").strip()
+                if not date_val:
+                    raise ValueError(f"Empty date encountered in CSV file {path}.")
+                if date_val in raw_rows:
+                    raise ValueError(f"Duplicate date {date_val!r} in CSV file {path}.")
+                raw_rows[date_val] = row
+
+        sorted_dates = sorted(raw_rows.keys())
+        if start_date is not None:
+            sorted_dates = [d for d in sorted_dates if d >= start_date]
+        if end_date is not None:
+            sorted_dates = [d for d in sorted_dates if d <= end_date]
+        if max_entries is not None:
+            sorted_dates = sorted_dates[-max_entries:]
+
+        if len(sorted_dates) < 2:
+            raise ValueError(
+                f"CSV file {path} has fewer than 2 rows after filtering "
+                f"(found {len(sorted_dates)})."
+            )
+
+        price_dates = tuple(sorted_dates)
+        return_dates = tuple(sorted_dates[1:])
+        aligned_prices: dict[str, tuple[float, ...]] = {}
+        aligned_returns: dict[str, tuple[float, ...]] = {}
+        all_anomalies: list[PriceAnomaly] = []
+
+        for col, ticker in zip(selected_cols, normalized_tickers, strict=True):
+            prices_list: list[float] = []
+            for d in price_dates:
+                raw_val = raw_rows[d].get(col)
+                if raw_val is None or raw_val.strip() == "":
+                    raise ValueError(f"Missing price for {ticker} on {d} in {path}.")
+                try:
+                    price = float(raw_val)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Non-numeric price {raw_val!r} for {ticker} on {d} in {path}."
+                    ) from exc
+                if not math.isfinite(price) or price <= 0.0:
+                    raise ValueError(f"Invalid price {price!r} for {ticker} on {d} in {path}.")
+                prices_list.append(price)
+
+            ticker_prices = tuple(prices_list)
+            ticker_returns = tuple(
+                (ticker_prices[idx] - ticker_prices[idx - 1]) / ticker_prices[idx - 1]
+                for idx in range(1, len(ticker_prices))
+            )
+            aligned_prices[ticker] = ticker_prices
+            aligned_returns[ticker] = ticker_returns
+            all_anomalies.extend(
+                detect_anomalous_returns(
+                    price_dates,
+                    ticker_prices,
+                    ticker=ticker,
+                    threshold=anomaly_threshold,
+                )
+            )
+
+        rf_returns: tuple[float, ...] | None = None
+        if risk_free_column is not None:
+            rf_raw: list[float] = []
+            for d in price_dates:
+                raw_rf = raw_rows[d].get(risk_free_column)
+                if raw_rf is None or raw_rf.strip() == "":
+                    raise ValueError(
+                        f"Missing risk-free value for {risk_free_column!r} on {d} in {path}."
+                    )
+                try:
+                    val = float(raw_rf)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Non-numeric risk-free value {raw_rf!r} on {d} in {path}."
+                    ) from exc
+                if not math.isfinite(val):
+                    raise ValueError(f"Non-finite risk-free value {val!r} on {d} in {path}.")
+                rf_raw.append(val)
+
+            if risk_free_mode == "price":
+                if any(v <= 0.0 for v in rf_raw):
+                    raise ValueError(
+                        f"Risk-free price column {risk_free_column!r} must be strictly positive."
+                    )
+                rf_returns = tuple(
+                    (rf_raw[idx] - rf_raw[idx - 1]) / rf_raw[idx - 1]
+                    for idx in range(1, len(rf_raw))
+                )
+            elif risk_free_mode == "annual_pct":
+                rf_returns = tuple(
+                    ((1.0 + v / 100.0) ** (1.0 / float(trading_days)) - 1.0)
+                    if (1.0 + v / 100.0) > 0.0
+                    else 0.0
+                    for v in rf_raw[1:]
+                )
+            else:
+                rf_returns = tuple(rf_raw[1:])
+
+        n_periods = len(return_dates)
+        return_matrix = tuple(
+            tuple(aligned_returns[ticker][t] for ticker in normalized_tickers)
+            for t in range(n_periods)
+        )
+
+        return cls(
+            tickers=normalized_tickers,
+            price_dates=price_dates,
+            dates=return_dates,
+            prices=aligned_prices,
+            returns=aligned_returns,
+            return_matrix=return_matrix,
+            anomalies=tuple(all_anomalies),
+            uses_adjusted_close={ticker: True for ticker in normalized_tickers},
+            risk_free_returns=rf_returns,
         )
