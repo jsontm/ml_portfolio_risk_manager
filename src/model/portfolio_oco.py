@@ -283,8 +283,17 @@ class FollowTheLeaderPortfolio:
 
     def _solve_cover_bcrp(self) -> list[float]:
         """Solve historical BCRP on the simplex via Pairwise Frank-Wolfe with 1D Newton."""
-        weights = list(self._weights)
         t_count = len(self._dots)
+        if t_count == 1:
+            rels = [col[0] for col in self._asset_relatives]
+            max_rel = max(rels)
+            winners = [idx for idx, r_val in enumerate(rels) if abs(r_val - max_rel) <= 1e-12]
+            share = 1.0 / float(len(winners))
+            weights = [share if idx in winners else 0.0 for idx in range(self._n_assets)]
+            self._dots[0] = max(_MIN_PRICE_RELATIVE, max_rel)
+            return weights
+
+        weights = list(self._weights)
         inv_t = 1.0 / float(t_count)
 
         for _ in range(self.max_iter):
@@ -327,7 +336,7 @@ class FollowTheLeaderPortfolio:
                 else:
                     gamma = 0.5 * (lo + hi)
 
-                for _ in range(16):
+                for _ in range(12):
                     g_val = 0.0
                     h_val = 0.0
                     for p_val, d_val in zip(dots, deltas, strict=True):
@@ -335,13 +344,13 @@ class FollowTheLeaderPortfolio:
                         ratio = d_val / denom
                         g_val += ratio
                         h_val -= ratio * ratio
-                    if abs(g_val) * inv_t <= 1e-11:
+                    if abs(g_val) * inv_t <= 1e-10:
                         break
                     if g_val > 0.0:
                         lo = gamma
                     else:
                         hi = gamma
-                    if hi - lo <= 1e-12:
+                    if hi - lo <= 1e-11:
                         gamma = 0.5 * (lo + hi)
                         break
                     if h_val < 0.0:
@@ -880,10 +889,13 @@ class RiskManagedPortfolio:
          ``n_assets * max_weight < 1``).
       2. **Realized volatility targeting** (``target_annual_vol``): scales risky exposure
          by ``min(max_leverage, target_annual_vol / realized_annual_vol)`` into cash using
-         strictly historical daily portfolio returns.
+         strictly historical daily returns. When ``vol_on_unscaled=True`` (default),
+         realized volatility is measured on the unscaled (post-cap, pre-deleverage) risky
+         basket so deleveraging never causes closed-loop volatility-targeting collapse.
       3. **Drawdown circuit breaker** (``max_drawdown``): scales risky exposure by
          ``drawdown_scale`` whenever historical portfolio drawdown reaches ``max_drawdown``
-         (with optional hysteresis recovery threshold ``recovery_drawdown``).
+         (with hysteresis recovery threshold ``recovery_drawdown`` and optional
+         ``cost_bps_hint`` so internal drawdown stays aligned with net-of-cost wealth).
     """
 
     def __init__(
@@ -900,6 +912,8 @@ class RiskManagedPortfolio:
         drawdown_scale: float = 0.25,
         recovery_drawdown: float | None = None,
         cash_daily_return: float = 0.0,
+        vol_on_unscaled: bool = True,
+        cost_bps_hint: float = 0.0,
         name: str | None = None,
     ) -> None:
         if max_weight is not None and (
@@ -933,6 +947,8 @@ class RiskManagedPortfolio:
                 f"recovery_drawdown must be in [0, max_drawdown={max_drawdown}], "
                 f"got {recovery_drawdown!r}."
             )
+        if not math.isfinite(cost_bps_hint) or cost_bps_hint < 0.0:
+            raise ValueError(f"cost_bps_hint must be finite and >= 0, got {cost_bps_hint!r}.")
 
         self.inner: PortfolioStrategy = inner
         self.max_weight: float | None = max_weight
@@ -945,6 +961,8 @@ class RiskManagedPortfolio:
         self.drawdown_scale: float = float(drawdown_scale)
         self.recovery_drawdown: float | None = recovery_drawdown
         self.cash_daily_return: float = float(cash_daily_return)
+        self.vol_on_unscaled: bool = bool(vol_on_unscaled)
+        self.cost_bps_hint: float = float(cost_bps_hint)
         self._name = name or f"risk_managed_{inner.name}"
 
         self._n_assets: int = 0
@@ -952,7 +970,10 @@ class RiskManagedPortfolio:
         self._wealth: float = 1.0
         self._peak_wealth: float = 1.0
         self._brake_active: bool = False
+        self._last_risky_weights: list[float] = []
         self._last_weights: list[float] = []
+        self._drifted_weights: list[float] | None = None
+        self._drifted_cash: float = 1.0
 
     @property
     def name(self) -> str:
@@ -986,7 +1007,10 @@ class RiskManagedPortfolio:
         self._wealth = 1.0
         self._peak_wealth = 1.0
         self._brake_active = False
+        self._last_risky_weights = [0.0] * n_assets
         self._last_weights = [0.0] * n_assets
+        self._drifted_weights = None
+        self._drifted_cash = 1.0
 
     def select_weights(self) -> list[float]:
         if self._n_assets < 1:
@@ -995,15 +1019,18 @@ class RiskManagedPortfolio:
         raw = self.inner.select_weights()
         total_raw = sum(raw)
         if total_raw <= 0.0:
+            self._last_risky_weights = [0.0] * self._n_assets
             self._last_weights = [0.0] * self._n_assets
             return list(self._last_weights)
 
         weights = list(raw)
 
-        # 1. Concentration cap
+        # 1. Concentration cap (defines the unscaled risky basket)
         if self.max_weight is not None:
             target_total = min(total_raw, self._n_assets * self.max_weight)
             weights = project_capped_simplex(weights, cap=self.max_weight, total=target_total)
+
+        self._last_risky_weights = list(weights)
 
         # 2. Realized volatility targeting into cash
         exposure_scale = self.max_leverage
@@ -1025,13 +1052,45 @@ class RiskManagedPortfolio:
         rets = _validate_asset_returns(asset_returns, self._n_assets)
         weights = self._last_weights
         cash_weight = max(0.0, 1.0 - sum(weights))
-        port_ret = (
+        gross_ret = (
             sum(w * r for w, r in zip(weights, rets, strict=True))
             + cash_weight * self.cash_daily_return
         )
 
-        self._return_window.append(port_ret)
-        self._wealth = max(_MIN_PRICE_RELATIVE, self._wealth * (1.0 + port_ret))
+        # Account for estimated drifted one-way turnover cost so drawdown stays
+        # aligned with net backtest wealth when cost_bps_hint > 0.
+        if self._drifted_weights is None:
+            turnover = 0.0
+        else:
+            asset_diff = sum(
+                abs(w - dw) for w, dw in zip(weights, self._drifted_weights, strict=True)
+            )
+            turnover = 0.5 * (asset_diff + abs(cash_weight - self._drifted_cash))
+        tx_cost = turnover * (self.cost_bps_hint / 10_000.0)
+        net_ret = (1.0 + gross_ret) * (1.0 - tx_cost) - 1.0
+
+        denom = 1.0 + gross_ret
+        if denom > _MIN_PRICE_RELATIVE:
+            self._drifted_weights = [
+                w * (1.0 + r) / denom for w, r in zip(weights, rets, strict=True)
+            ]
+            self._drifted_cash = cash_weight * (1.0 + self.cash_daily_return) / denom
+        else:
+            self._drifted_weights = [0.0] * self._n_assets
+            self._drifted_cash = 1.0
+
+        if self.vol_on_unscaled:
+            risky_w = self._last_risky_weights
+            risky_cash = max(0.0, 1.0 - sum(risky_w))
+            vol_obs_ret = (
+                sum(w * r for w, r in zip(risky_w, rets, strict=True))
+                + risky_cash * self.cash_daily_return
+            )
+        else:
+            vol_obs_ret = net_ret
+
+        self._return_window.append(vol_obs_ret)
+        self._wealth = max(_MIN_PRICE_RELATIVE, self._wealth * (1.0 + net_ret))
         self._peak_wealth = max(self._peak_wealth, self._wealth)
 
         if self.max_drawdown is not None:

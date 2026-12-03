@@ -95,7 +95,11 @@ class DatasetBenchmarkReport:
         }
 
 
-def build_default_strategies(*, seed: int = 42) -> list[tuple[str, PortfolioStrategy]]:
+def build_default_strategies(
+    *,
+    seed: int = 42,
+    cost_bps: float = 0.0,
+) -> list[tuple[str, PortfolioStrategy]]:
     """Build the canonical portfolio strategy suite with output CSV filename keys."""
     return [
         ("equal_weight", EqualWeightPortfolio(name="equal_weight")),
@@ -181,6 +185,9 @@ def build_default_strategies(*, seed: int = 42) -> list[tuple[str, PortfolioStra
                 target_annual_vol=0.15,
                 max_drawdown=0.15,
                 drawdown_scale=0.25,
+                recovery_drawdown=0.075,
+                vol_on_unscaled=True,
+                cost_bps_hint=cost_bps,
                 name="risk_managed_eg",
             ),
         ),
@@ -192,6 +199,9 @@ def build_default_strategies(*, seed: int = 42) -> list[tuple[str, PortfolioStra
                 target_annual_vol=0.15,
                 max_drawdown=0.15,
                 drawdown_scale=0.25,
+                recovery_drawdown=0.075,
+                vol_on_unscaled=True,
+                cost_bps_hint=cost_bps,
                 name="risk_managed_ftrl_entropic",
             ),
         ),
@@ -258,7 +268,7 @@ def run_dataset_benchmark(
     )
     mc_mean = sum(mc_returns) / float(len(mc_returns))
 
-    strategies = build_default_strategies(seed=seed)
+    strategies = build_default_strategies(seed=seed, cost_bps=cost_bps)
     results_by_key: dict[str, BacktestResult] = {}
     for key, strategy in strategies:
         results_by_key[key] = run_portfolio_backtest(strategy, dataset, cost_bps=cost_bps)
