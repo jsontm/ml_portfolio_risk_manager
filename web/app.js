@@ -339,6 +339,12 @@
     dom.regimePresets.classList.remove("hidden");
 
     ds.regime_presets.forEach((preset) => {
+      if (
+        (preset.start && ds.end_date && preset.start > ds.end_date) ||
+        (preset.end && ds.start_date && preset.end < ds.start_date)
+      ) {
+        return;
+      }
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `regime-btn${
@@ -390,7 +396,8 @@
     const snap = getCurrentSnapshot();
     if (!ds || !snap) return;
 
-    dom.datasetWindow.textContent = `${ds.start_date} → ${ds.end_date} · ${ds.n_periods}d · ${snap.cost_bps} bps`;
+    const rfSuffix = ds.has_risk_free ? " · FRED 3M T-Bill RF" : "";
+    dom.datasetWindow.textContent = `${ds.start_date} → ${ds.end_date} · ${ds.n_periods}d · ${snap.cost_bps} bps${rfSuffix}`;
     const tickerPreview =
       ds.tickers.length <= 6
         ? ds.tickers.join(", ")

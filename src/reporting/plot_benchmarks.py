@@ -22,7 +22,7 @@ from src.reporting.main_report import DEFAULT_OUTPUT_DIR
 
 DEFAULT_IMAGES_DIR: Path = REPO_ROOT / "docs" / "images"
 
-DEFAULT_DATASET_ORDER: tuple[str, ...] = ("increasing", "mixed", "big")
+DEFAULT_DATASET_ORDER: tuple[str, ...] = ("increasing", "mixed", "big", "modern_regimes")
 
 FAMILY_COLORS: dict[str, str] = {
     "Baseline": "#334155",

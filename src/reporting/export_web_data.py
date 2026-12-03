@@ -21,14 +21,14 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
-from src.data.json_functions import AlignedStockDataset
+from src.data.api_calls import REPO_ROOT
 from src.model.portfolio_oco import EpsilonGreedyPortfolio
 from src.reporting.main_report import (
-    DATASETS,
     DEFAULT_OUTPUT_DIR,
     EPSILON_SWEEP_VALUES,
+    available_datasets,
     build_default_strategies,
+    load_named_dataset,
 )
 from src.reporting.metrics import (
     BacktestResult,
@@ -119,6 +119,35 @@ DATASET_METADATA: dict[str, dict[str, Any]] = {
                 "label": "Q4 2018 Selloff",
                 "start": "2018-09-20",
                 "end": "2019-04-18",
+            },
+        ],
+    },
+    "modern_regimes": {
+        "short_label": "Modern ETFs (9)",
+        "title": "Modern Cross-Asset ETFs (2019-2026)",
+        "subtitle": (
+            "9 liquid cross-asset ETFs (equities, Treasuries, gold, commodities, REITs) "
+            "with time-varying FRED 3M T-bill yields"
+        ),
+        "regime_presets": [
+            {"id": "full", "label": "Full", "start": None, "end": None},
+            {
+                "id": "covid_2020",
+                "label": "2020 COVID",
+                "start": "2020-01-02",
+                "end": "2020-12-31",
+            },
+            {
+                "id": "rate_shock_2022",
+                "label": "2022 Rate Shock",
+                "start": "2022-01-03",
+                "end": "2022-12-30",
+            },
+            {
+                "id": "cycle_2023_26",
+                "label": "2023-26 Cycle",
+                "start": "2023-01-03",
+                "end": None,
             },
         ],
     },
@@ -517,11 +546,16 @@ def export_web_data_bundle(
     seed: int = 42,
     weight_sample_step: int = 5,
     data_dir: Path | str | None = None,
+    modern_etfs_csv: Path | str | None = None,
 ) -> dict[str, Path]:
     """Run honest backend sweeps and write chunked ``schema_version: 2`` JSON artifacts."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ds_order = list(dataset_names) if dataset_names is not None else list(DATASETS.keys())
+    ds_order = (
+        list(dataset_names)
+        if dataset_names is not None
+        else available_datasets(modern_etfs_csv=modern_etfs_csv)
+    )
     clean_bps = tuple(sorted({float(b) for b in bps_presets}))
     if not clean_bps:
         raise ValueError("bps_presets must contain at least one cost value.")
@@ -532,12 +566,10 @@ def export_web_data_bundle(
     written_paths: dict[str, Path] = {}
 
     for ds_key in ds_order:
-        tickers, default_entries = DATASETS[ds_key]
-        dataset = AlignedStockDataset.from_tickers(
-            tickers,
-            max_entries=default_entries,
-            data_dir=data_dir or DEFAULT_DATA_DIR,
-            auto_fetch=False,
+        dataset = load_named_dataset(
+            ds_key,
+            data_dir=data_dir,
+            modern_etfs_csv=modern_etfs_csv,
         )
         ds_meta = DATASET_METADATA.get(
             ds_key,
@@ -677,6 +709,7 @@ def export_web_data_bundle(
             "start_date": dataset.start_date,
             "end_date": dataset.end_date,
             "n_periods": dataset.n_periods,
+            "has_risk_free": dataset.risk_free_returns is not None,
             "mc_trials": mc_trials,
             "bps_presets": [f"{b:g}" for b in clean_bps],
             "default_bps": default_bps_key,
@@ -710,6 +743,7 @@ def export_web_data_bundle(
             "start_date": dataset.start_date,
             "end_date": dataset.end_date,
             "n_periods": dataset.n_periods,
+            "has_risk_free": dataset.risk_free_returns is not None,
             "data_file": ds_filename,
             "weights_file": weights_filename,
             "regime_presets": ds_meta["regime_presets"],
@@ -949,6 +983,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     parser.add_argument(
+        "--datasets",
+        type=str,
+        default=None,
+        help="Optional comma-separated dataset keys to export (default: all available).",
+    )
+    parser.add_argument(
+        "--modern-etfs-csv",
+        type=Path,
+        default=None,
+        help="Optional path to modern cross-asset ETF CSV.",
+    )
+    parser.add_argument(
         "--input-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
@@ -971,11 +1017,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     bps_presets = _parse_bps_presets(args.cost_sweep)
+    ds_filter = (
+        [item.strip() for item in args.datasets.split(",") if item.strip()]
+        if args.datasets
+        else None
+    )
     written_map = export_web_data_bundle(
         output_dir=args.output_dir,
+        dataset_names=ds_filter,
         bps_presets=bps_presets,
         mc_trials=args.mc_trials,
         seed=args.seed,
+        modern_etfs_csv=args.modern_etfs_csv,
     )
     print(
         f"Exported chunked v2 web explorer bundle ({len(written_map)} files) -> {args.output_dir}"

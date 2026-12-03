@@ -9,7 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from src.reporting.main_report import DATASETS, DEFAULT_OUTPUT_DIR, run_benchmark_suite
+from src.reporting.main_report import (
+    DATASETS,
+    DEFAULT_OUTPUT_DIR,
+    MODERN_REGIMES_KEY,
+    available_datasets,
+    run_benchmark_suite,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -22,9 +28,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dataset",
-        choices=[*DATASETS.keys(), "all"],
+        choices=[*DATASETS.keys(), MODERN_REGIMES_KEY, "all"],
         default="all",
-        help="Aligned stock universe to benchmark (default: all).",
+        help="Aligned asset universe to benchmark (default: all available).",
     )
     parser.add_argument(
         "--suite",
@@ -72,6 +78,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Directory containing cached <TICKER>_stock_data.json files.",
     )
     parser.add_argument(
+        "--modern-etfs-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to modern cross-asset ETF CSV "
+            "(default: src/data/CSV/modern_regimes_etfs.csv)."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
@@ -110,11 +125,12 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
         if ds_data["strategies"]:
             n_eff = ds_data["strategies"][0].get("effective_trials")
         neff_str = f" | N_eff={n_eff:.2f}" if isinstance(n_eff, (int, float)) else ""
+        rf_str = " | RF=FRED 3M" if ds_data.get("has_risk_free") else ""
         header = (
             f"=== Dataset: {ds_name} "
-            f"({len(ds_data['tickers'])} stocks | {ds_data['start_date']} -> {ds_data['end_date']} "
+            f"({len(ds_data['tickers'])} assets | {ds_data['start_date']} -> {ds_data['end_date']} "
             f"| {ds_data['n_periods']} days | cost={ds_data['cost_bps']:.1f} bps"
-            f"{neff_str} | MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
+            f"{rf_str}{neff_str} | MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
         )
         lines.append(header)
         lines.append(
@@ -169,7 +185,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_entries is not None and args.max_entries < 2:
         parser.error("--max-entries must be >= 2.")
 
-    dataset_names = list(DATASETS.keys()) if args.dataset == "all" else [args.dataset]
+    dataset_names = (
+        available_datasets(modern_etfs_csv=args.modern_etfs_csv)
+        if args.dataset == "all"
+        else [args.dataset]
+    )
 
     if args.cost_sweep is not None:
         try:
@@ -191,6 +211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 suite=args.suite,
                 data_dir=args.data_dir,
+                modern_etfs_csv=args.modern_etfs_csv,
                 output_dir=sub_dir,
                 max_entries=args.max_entries,
                 write_outputs=not args.no_write,
@@ -210,6 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         suite=args.suite,
         data_dir=args.data_dir,
+        modern_etfs_csv=args.modern_etfs_csv,
         output_dir=args.output_dir,
         max_entries=args.max_entries,
         write_outputs=not args.no_write,
