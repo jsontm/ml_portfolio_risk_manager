@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import operator
+import random
 from collections.abc import Sequence
 from typing import Literal
 
@@ -456,3 +457,173 @@ class DampedOnlineNewtonPortfolio:
             max_iter=self.max_proj_iter,
             tol=self.proj_tol,
         )
+
+
+def _solve_tsallis_half_simplex(
+    cum_losses: Sequence[float],
+    eta: float,
+) -> list[float]:
+    """Solve ``sum_i (eta * (cum_losses[i] + lam))^{-2} = 1`` for ``lam > -min(cum_losses)``.
+
+    Exact KKT solution for 1/2-Tsallis entropy FTRL
+    ``argmin_{p in Delta_K} <L, p> - (2/eta) sum sqrt(p_i)`` via exact analytical
+    brackets ``[sqrt(m_min)/eta, sqrt(K)/eta]`` and safeguarded Newton.
+    """
+    k = len(cum_losses)
+    if k == 0:
+        raise ValueError("cum_losses must be non-empty.")
+    if not math.isfinite(eta) or eta <= 0.0:
+        raise ValueError(f"eta must be finite and > 0, got {eta!r}.")
+
+    min_l = min(cum_losses)
+    shifted = [loss - min_l for loss in cum_losses]
+    m_min = max(1, sum(1 for s in shifted if s <= 1e-15))
+
+    inv_eta = 1.0 / eta
+    lo = math.sqrt(float(m_min)) * inv_eta * (1.0 - 1e-12)
+    hi = math.sqrt(float(k)) * inv_eta * (1.0 + 1e-12)
+    mu = 0.5 * (lo + hi)
+
+    for _ in range(60):
+        f_val = -1.0
+        df_val = 0.0
+        for s_i in shifted:
+            z = eta * (s_i + mu)
+            inv_z = 1.0 / max(1e-15, z)
+            inv_z2 = inv_z * inv_z
+            f_val += inv_z2
+            df_val -= 2.0 * eta * inv_z2 * inv_z
+
+        if abs(f_val) <= 1e-13:
+            break
+        if f_val > 0.0:
+            lo = mu
+        else:
+            hi = mu
+        if hi - lo <= 1e-14 * max(1.0, abs(mu)):
+            mu = 0.5 * (lo + hi)
+            break
+        if df_val < 0.0:
+            cand = mu - f_val / df_val
+            mu = cand if lo < cand < hi else 0.5 * (lo + hi)
+        else:
+            mu = 0.5 * (lo + hi)
+
+    probs = [1.0 / (max(1e-15, eta * (s_i + mu)) ** 2) for s_i in shifted]
+    total = sum(probs)
+    return [p / total for p in probs]
+
+
+class TsallisINFPortfolio:
+    """Best-of-Both-Worlds 1/2-Tsallis-INF bandit portfolio (Zimmert & Seldin, JMLR 2021).
+
+    True single-asset bandit-feedback strategy directly comparable to
+    :class:`EpsilonGreedyPortfolio`:
+      - Samples one arm ``I_t ~ p_t`` and invests 100% in asset ``I_t``.
+      - Maps realized log-return strictly into bounded ``[0, 1]`` loss via
+        ``ell = clip((return_clip - log(1 + r)) / (2 * return_clip), 0, 1)``.
+      - Updates cumulative loss estimates via Zimmert & Seldin (2021) Section 4
+        Reduced-Variance importance weighting ``(ell - b_i) * I[i == I_t] / p_i + b_i``
+        with ``b_i = 0.5 * I[p_i >= eta_t]`` and solves 1/2-Tsallis FTRL in ``O(K)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        eta: float = 1.0,
+        return_clip: float = 0.15,
+        min_hold_days: int = 1,
+        seed: int | None = 42,
+        name: str = "tsallis_inf_bandit",
+    ) -> None:
+        if not math.isfinite(eta) or eta <= 0.0:
+            raise ValueError(f"eta must be finite and > 0, got {eta!r}.")
+        if not math.isfinite(return_clip) or return_clip <= 0.0:
+            raise ValueError(f"return_clip must be finite and > 0, got {return_clip!r}.")
+        if min_hold_days < 1:
+            raise ValueError(f"min_hold_days must be >= 1, got {min_hold_days!r}.")
+
+        self.eta: float = float(eta)
+        self.return_clip: float = float(return_clip)
+        self.min_hold_days: int = min_hold_days
+        self.seed: int | None = seed
+        self._name = name
+
+        self._rng: random.Random = random.Random(seed)
+        self._n_assets: int = 0
+        self._cum_losses: list[float] = []
+        self._probs: list[float] = []
+        self._step: int = 0
+        self._active_arm: int | None = None
+        self._hold_counter: int = 0
+        self._block_loss_sum: float = 0.0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def arm_probabilities(self) -> list[float]:
+        """Current 1/2-Tsallis-INF arm sampling probabilities ``p_t``."""
+        return list(self._probs)
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._rng = random.Random(self.seed)
+        self._n_assets = n_assets
+        self._cum_losses = [0.0] * n_assets
+        self._probs = [1.0 / float(n_assets)] * n_assets
+        self._step = 0
+        self._active_arm = None
+        self._hold_counter = 0
+        self._block_loss_sum = 0.0
+
+    def _sample_arm(self) -> int:
+        u = self._rng.random()
+        acc = 0.0
+        for idx, prob in enumerate(self._probs):
+            acc += prob
+            if u < acc:
+                return idx
+        return self._n_assets - 1
+
+    def _bounded_loss(self, simple_return: float) -> float:
+        log_ret = math.log(max(_MIN_PRICE_RELATIVE, 1.0 + simple_return))
+        scaled = (self.return_clip - log_ret) / (2.0 * self.return_clip)
+        return max(0.0, min(1.0, scaled))
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        if self._active_arm is None or self._hold_counter == 0:
+            self._active_arm = self._sample_arm()
+        arm = self._active_arm
+        return [1.0 if idx == arm else 0.0 for idx in range(self._n_assets)]
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        arm = self._active_arm if self._active_arm is not None else self._sample_arm()
+
+        # Bandit feedback: observe ONLY the chosen arm's return.
+        self._block_loss_sum += self._bounded_loss(rets[arm])
+        self._hold_counter += 1
+        if self._hold_counter < self.min_hold_days:
+            return
+
+        avg_loss = self._block_loss_sum / float(self._hold_counter)
+        self._block_loss_sum = 0.0
+        self._hold_counter = 0
+        self._active_arm = None
+
+        self._step += 1
+        eta_t = self.eta / math.sqrt(float(self._step))
+
+        # Zimmert & Seldin (2021) Section 4 Reduced-Variance IW estimator.
+        for idx in range(self._n_assets):
+            p_i = max(1e-12, self._probs[idx])
+            shift = 0.5 if p_i >= eta_t else 0.0
+            iw_loss = shift + ((avg_loss - shift) / p_i if idx == arm else 0.0)
+            self._cum_losses[idx] += iw_loss
+
+        self._probs = _solve_tsallis_half_simplex(self._cum_losses, eta_t)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
 
@@ -12,7 +13,9 @@ from src.model.modern_ops import (
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
     SoftBayesPortfolio,
+    TsallisINFPortfolio,
     _solve_log_barrier_simplex,
+    _solve_tsallis_half_simplex,
 )
 from src.reporting.metrics import run_portfolio_backtest
 
@@ -94,4 +97,46 @@ def test_dons_sherman_morrison_inverse_parity_and_runtime_budget() -> None:
         dons_bench.update(row)
     elapsed = time.perf_counter() - t_start
     assert elapsed < 0.5, f"DONS took {elapsed:.3f}s for 1000x15 (budget < 0.5s)"
+
+
+def test_tsallis_half_simplex_kkt_and_bandit_convergence() -> None:
+    # 1. Exact KKT stationarity: 1 / (eta * sqrt(p_i)) - L_i == lam (constant across i).
+    losses = [2.4, 1.1, 3.8, 1.1, 5.0]
+    eta = 0.75
+    probs = _solve_tsallis_half_simplex(losses, eta)
+    assert sum(probs) == pytest.approx(1.0, abs=1e-12)
+    assert all(p > 0.0 for p in probs)
+    lambdas = [1.0 / (eta * math.sqrt(p)) - l_i for p, l_i in zip(probs, losses, strict=True)]
+    for lam in lambdas[1:]:
+        assert lam == pytest.approx(lambdas[0], abs=1e-10)
+
+    # 2. Stationary bandit convergence & RNG isolation + bounded loss clipping.
+    b1 = TsallisINFPortfolio(eta=1.5, return_clip=0.10, seed=7)
+    b2 = TsallisINFPortfolio(eta=1.5, return_clip=0.10, seed=7)
+    b1.reset(4)
+    b2.reset(4)
+    assert b1._bounded_loss(10.0) == 0.0
+    assert b1._bounded_loss(-0.99) == 1.0
+
+    # Arm 2 dominates every day (+3% vs -2% for others).
+    for _ in range(300):
+        w1 = b1.select_weights()
+        w2 = b2.select_weights()
+        assert w1 == w2
+        assert sorted(w1) == [0.0, 0.0, 0.0, 1.0]
+        b1.update([-0.02, -0.02, 0.03, -0.02])
+        b2.update([-0.02, -0.02, 0.03, -0.02])
+
+    assert b1.arm_probabilities[2] > 0.75
+
+    # 3. min_hold_days reduces bandit switching turnover materially.
+    ds = generate_regime_stress_dataset(seed=42, n_assets=5)
+    res_daily = run_portfolio_backtest(
+        TsallisINFPortfolio(min_hold_days=1, seed=42), ds, cost_bps=10.0
+    )
+    res_hold5 = run_portfolio_backtest(
+        TsallisINFPortfolio(min_hold_days=5, seed=42), ds, cost_bps=10.0
+    )
+    assert sum(res_hold5.turnovers) < 0.35 * sum(res_daily.turnovers)
+
 
