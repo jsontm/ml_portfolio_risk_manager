@@ -1,0 +1,60 @@
+name: Refresh Modern ETF Snapshot (PR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Earliest ISO date to retain in modern_regimes_etfs.csv"
+        required: false
+        default: "2019-01-01"
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install optional Matplotlib for chart regeneration
+        run: python3 -m pip install --upgrade pip matplotlib
+
+      - name: Fetch modern cross-asset ETFs & FRED DTB3 yields
+        run: python3 scripts/fetch_modern_etfs.py --start-date "${{ inputs.start_date || '2019-01-01' }}"
+
+      - name: Run 20-strategy benchmarks (10 bps, 500 MC trials)
+        run: python3 -m src.cli --dataset all --cost-bps 10 --mc-trials 500
+
+      - name: Export chunked v2 web explorer data bundle
+        run: python3 -m src.reporting.export_web_data
+
+      - name: Regenerate static Matplotlib charts
+        run: python3 -m src.reporting.plot_benchmarks --input-dir src/data/output --output-dir docs/images
+
+      - name: Open snapshot Pull Request if files changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet && [ -z "$(git status --porcelain src/data/CSV src/data/output web/data docs/images)" ]; then
+            echo "No snapshot changes detected."
+            exit 0
+          fi
+          BRANCH="chore/refresh-modern-etfs-$(date -u +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add src/data/CSV/modern_regimes_etfs.csv src/data/output web/data docs/images
+          git commit -m "Refresh modern_regimes ETF dataset, benchmarks, web data & charts"
+          git push -u origin "$BRANCH" --force
+          gh pr create --base master --head "$BRANCH" \
+            --title "Refresh modern_regimes ETF snapshot ($(date -u +%Y-%m-%d))" \
+            --body "Automated refresh of \`src/data/CSV/modern_regimes_etfs.csv\` (Stooq ETFs + FRED DTB3), 20-strategy benchmarks, chunked v2 web explorer bundle, and static charts."

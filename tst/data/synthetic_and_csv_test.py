@@ -97,3 +97,68 @@ def test_synthetic_regime_stress_dataset_determinism_and_rf_backtest() -> None:
         risk_free_returns=(0.0,) * ds1.n_periods,
     )
     assert m_with_rf.sharpe_ratio < m_zero_rf.sharpe_ratio
+
+
+def test_fetch_modern_etfs_parsers_rf_alignment_and_mocked_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import fetch_modern_etfs as fme
+
+    # Rate-limited or HTML Stooq response must raise cleanly.
+    with pytest.raises(RuntimeError, match="Invalid or rate-limited Stooq payload"):
+        fme._parse_stooq_close("Exceeded the daily hits limit", "SPY")
+    with pytest.raises(RuntimeError, match="Invalid or rate-limited Stooq payload"):
+        fme._parse_stooq_close("<html>blocked</html>", "SPY")
+
+    # Initial bond holiday backfill + carry-forward across missing dates.
+    raw_rf = fme._parse_fred_dtb3(
+        "observation_date,DTB3\n"
+        "2019-12-31,1.52\n"
+        "2020-01-02,.\n"
+        "2020-01-03,1.49\n"
+    )
+    aligned = fme._align_risk_free_series(["2020-01-02", "2020-01-03", "2020-01-06"], raw_rf)
+    assert aligned == {"2020-01-02": 1.52, "2020-01-03": 1.49, "2020-01-06": 1.49}
+
+    payloads = {
+        fme.STOOQ_CSV_TEMPLATE.format(symbol="spy"): (
+            "Date,Open,High,Low,Close,Volume\n"
+            "2020-01-02,320,322,319,321.5,1000\n"
+            "2020-01-03,321,323,320,319.0,1000\n"
+            "2020-01-06,319,324,318,323.0,1000\n"
+        ),
+        fme.STOOQ_CSV_TEMPLATE.format(symbol="tlt"): (
+            "Date,Open,High,Low,Close,Volume\n"
+            "2020-01-02,137,138,136,137.5,500\n"
+            "2020-01-03,138,140,137,139.2,500\n"
+            "2020-01-06,139,140,138,138.7,500\n"
+        ),
+        fme.FRED_DTB3_CSV_URL: (
+            "observation_date,DTB3\n"
+            "2019-12-31,1.52\n"
+            "2020-01-02,.\n"
+            "2020-01-03,1.49\n"
+            "2020-01-06,1.51\n"
+        ),
+    }
+    monkeypatch.setattr(fme, "_download_text", lambda url, **_: payloads[url])
+    out_csv = tmp_path / "modern_regimes_etfs.csv"
+    written = fme.fetch_and_write_modern_etfs(
+        tickers=("SPY", "TLT"),
+        start_date="2020-01-01",
+        output_path=out_csv,
+        include_fred_rf=True,
+        request_delay=0.0,
+    )
+    assert written == out_csv
+    ds = AlignedStockDataset.from_adjusted_csv(
+        out_csv,
+        risk_free_column="RF_PCT_ANN",
+        risk_free_mode="annual_pct",
+    )
+    assert ds.tickers == ("SPY", "TLT")
+    assert ds.dates == ("2020-01-03", "2020-01-06")
+    assert ds.risk_free_returns is not None
+    assert ds.risk_free_returns[0] == pytest.approx((1.0149) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+

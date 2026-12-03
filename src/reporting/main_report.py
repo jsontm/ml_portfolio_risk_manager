@@ -45,6 +45,8 @@ from src.reporting.report_helpers import (
 )
 
 DEFAULT_OUTPUT_DIR: Path = REPO_ROOT / "src" / "data" / "output"
+DEFAULT_MODERN_ETFS_CSV: Path = REPO_ROOT / "src" / "data" / "CSV" / "modern_regimes_etfs.csv"
+MODERN_REGIMES_KEY: str = "modern_regimes"
 EPSILON_SWEEP_VALUES: tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5)
 
 DATASETS: dict[str, tuple[tuple[str, ...], int]] = {
@@ -73,6 +75,61 @@ DATASETS: dict[str, tuple[tuple[str, ...], int]] = {
 }
 
 
+def available_datasets(modern_etfs_csv: Path | str | None = None) -> list[str]:
+    """Return ordered benchmark dataset keys currently available on disk."""
+    names = list(DATASETS.keys())
+    csv_path = Path(modern_etfs_csv) if modern_etfs_csv is not None else DEFAULT_MODERN_ETFS_CSV
+    if csv_path.is_file():
+        names.append(MODERN_REGIMES_KEY)
+    return names
+
+
+def _csv_has_column(csv_path: Path, column_name: str) -> bool:
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        header_line = handle.readline()
+    columns = [col.strip() for col in header_line.split(",")]
+    return column_name in columns
+
+
+def load_named_dataset(
+    dataset_name: str,
+    *,
+    data_dir: Path | str | None = None,
+    modern_etfs_csv: Path | str | None = None,
+    max_entries: int | None = None,
+) -> AlignedStockDataset:
+    """Load a named benchmark universe from bundled JSON caches or modern ETF CSV."""
+    if dataset_name == MODERN_REGIMES_KEY:
+        csv_path = (
+            Path(modern_etfs_csv) if modern_etfs_csv is not None else DEFAULT_MODERN_ETFS_CSV
+        )
+        if not csv_path.is_file():
+            raise FileNotFoundError(
+                f"Modern ETF CSV dataset not found at {csv_path}. "
+                "Generate it with `python3 scripts/fetch_modern_etfs.py --start-date 2019-01-01`."
+            )
+        rf_col = "RF_PCT_ANN" if _csv_has_column(csv_path, "RF_PCT_ANN") else None
+        return AlignedStockDataset.from_adjusted_csv(
+            csv_path,
+            risk_free_column=rf_col,
+            risk_free_mode="annual_pct",
+            max_entries=max_entries,
+        )
+
+    if dataset_name not in DATASETS:
+        valid = [*DATASETS.keys(), MODERN_REGIMES_KEY]
+        raise ValueError(f"Unknown dataset {dataset_name!r}; expected one of {valid}.")
+
+    tickers, default_entries = DATASETS[dataset_name]
+    effective_entries = max_entries if max_entries is not None else default_entries
+    return AlignedStockDataset.from_tickers(
+        tickers,
+        max_entries=effective_entries,
+        data_dir=data_dir or DEFAULT_DATA_DIR,
+        auto_fetch=False,
+    )
+
+
 @dataclass(frozen=True)
 class DatasetBenchmarkReport:
     """Structured results for one dataset across all benchmarked strategies."""
@@ -89,6 +146,7 @@ class DatasetBenchmarkReport:
     anomaly_count: int
     metrics: tuple[PortfolioMetrics, ...]
     written_files: tuple[str, ...]
+    has_risk_free: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +160,7 @@ class DatasetBenchmarkReport:
             "mc_median_return": self.mc_median_return,
             "mc_mean_return": self.mc_mean_return,
             "anomaly_count": self.anomaly_count,
+            "has_risk_free": self.has_risk_free,
             "strategies": [m.to_dict() for m in self.metrics],
             "written_files": list(self.written_files),
         }
@@ -356,23 +415,17 @@ def run_dataset_benchmark(
     seed: int = 42,
     suite: Literal["all", "legacy"] = "all",
     data_dir: Path | str | None = None,
+    modern_etfs_csv: Path | str | None = None,
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
     write_outputs: bool = True,
 ) -> DatasetBenchmarkReport:
     """Run all canonical strategies and baselines on a calendar-aligned dataset."""
-    if dataset_name not in DATASETS:
-        raise ValueError(
-            f"Unknown dataset {dataset_name!r}; expected one of {sorted(DATASETS.keys())}."
-        )
-
-    tickers, default_entries = DATASETS[dataset_name]
-    effective_entries = max_entries if max_entries is not None else default_entries
-    dataset = AlignedStockDataset.from_tickers(
-        tickers,
-        max_entries=effective_entries,
-        data_dir=data_dir or DEFAULT_DATA_DIR,
-        auto_fetch=False,
+    dataset = load_named_dataset(
+        dataset_name,
+        data_dir=data_dir,
+        modern_etfs_csv=modern_etfs_csv,
+        max_entries=max_entries,
     )
 
     mc_returns = simulate_random_choice_baseline(
@@ -456,6 +509,7 @@ def run_dataset_benchmark(
         anomaly_count=len(dataset.anomalies),
         metrics=tuple(metrics_list),
         written_files=tuple(written_files),
+        has_risk_free=dataset.risk_free_returns is not None,
     )
 
 
@@ -467,12 +521,17 @@ def run_benchmark_suite(
     seed: int = 42,
     suite: Literal["all", "legacy"] = "all",
     data_dir: Path | str | None = None,
+    modern_etfs_csv: Path | str | None = None,
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
     write_outputs: bool = True,
 ) -> dict[str, Any]:
     """Run benchmarks over selected datasets and optionally persist ``summary_report.json``."""
-    names = list(dataset_names) if dataset_names is not None else list(DATASETS.keys())
+    names = (
+        list(dataset_names)
+        if dataset_names is not None
+        else available_datasets(modern_etfs_csv=modern_etfs_csv)
+    )
     reports = [
         run_dataset_benchmark(
             name,
@@ -481,6 +540,7 @@ def run_benchmark_suite(
             seed=seed,
             suite=suite,
             data_dir=data_dir,
+            modern_etfs_csv=modern_etfs_csv,
             output_dir=output_dir,
             max_entries=max_entries,
             write_outputs=write_outputs,

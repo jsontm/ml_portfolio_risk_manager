@@ -3,6 +3,9 @@ name: Deploy Interactive Explorer to GitHub Pages
 on:
   push:
     branches: ["master"]
+  schedule:
+    # Refresh live 2019-present ETF & FRED T-bill data on the 1st of each month
+    - cron: "0 14 1 * *"
   workflow_dispatch:
 
 permissions:
@@ -26,8 +29,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Fetch live 2019-present cross-asset ETFs & FRED DTB3 yields (best-effort)
+        continue-on-error: true
+        run: python3 scripts/fetch_modern_etfs.py --start-date 2019-01-01
+
       - name: Export interactive backtest JSON bundle
         run: python3 -m src.reporting.export_web_data
+
+      - name: Verify exported manifest & chunk sizes
+        run: |
+          python3 -c "
+          import json
+          m = json.load(open('web/data/manifest.json'))
+          print('Datasets exported:', m['dataset_order'])
+          for k in m['dataset_order']:
+              d = m['datasets'][k]
+              print(f\"  - {k}: {d['start_date']} -> {d['end_date']} ({d['n_periods']}d, RF={d.get('has_risk_free')})\")
+          "
 
       - name: Prepare GitHub Pages bundle
         run: touch web/.nojekyll

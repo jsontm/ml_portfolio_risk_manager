@@ -119,3 +119,87 @@ def test_reprice_backtest_result_exact_parity() -> None:
         direct.cumulative_net_returns, abs=1e-14
     )
 
+
+def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> None:
+    import csv
+
+    import pytest
+
+    from src.cli import main as cli_main
+    from src.data.synthetic import generate_regime_stress_dataset
+    from src.reporting.main_report import available_datasets, load_named_dataset
+
+    missing_csv = tmp_path / "does_not_exist.csv"
+    assert available_datasets(modern_etfs_csv=missing_csv) == ["increasing", "mixed", "big"]
+    with pytest.raises(FileNotFoundError, match=r"fetch_modern_etfs\.py"):
+        load_named_dataset("modern_regimes", modern_etfs_csv=missing_csv)
+
+    # Materialize a realistic synthetic modern ETF CSV with RF_PCT_ANN spanning 2020-2023.
+    synth = generate_regime_stress_dataset(seed=11, n_assets=7)
+    csv_path = tmp_path / "modern_regimes_etfs.csv"
+    etf_names = ("SPY", "QQQ", "IWM", "TLT", "IEF", "GLD", "VNQ")
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["date", *etf_names, "RF_PCT_ANN"])
+        for i, dt in enumerate(synth.price_dates):
+            prices = [f"{synth.prices[t][i]:.6f}" for t in synth.tickers]
+            rf_daily = (
+                0.0
+                if i == 0 or synth.risk_free_returns is None
+                else synth.risk_free_returns[i - 1]
+            )
+            rf_ann_pct = ((1.0 + rf_daily) ** 252.0 - 1.0) * 100.0
+            writer.writerow([dt, *prices, f"{rf_ann_pct:.4f}"])
+
+    assert available_datasets(modern_etfs_csv=csv_path) == [
+        "increasing",
+        "mixed",
+        "big",
+        "modern_regimes",
+    ]
+
+    # Verify CLI --dataset modern_regimes runs cleanly with RF_PCT_ANN.
+    cli_out = tmp_path / "cli_out"
+    rc = cli_main(
+        [
+            "--dataset",
+            "modern_regimes",
+            "--modern-etfs-csv",
+            str(csv_path),
+            "--cost-bps",
+            "10",
+            "--mc-trials",
+            "10",
+            "--output-dir",
+            str(cli_out),
+            "--no-write",
+        ]
+    )
+    assert rc == 0
+
+    # Verify chunked v2 web export auto-detects modern_regimes and emits has_risk_free=True.
+    web_dir = tmp_path / "web_out"
+    written = export_web_data_bundle(
+        output_dir=web_dir,
+        dataset_names=("modern_regimes",),
+        bps_presets=(0.0, 10.0),
+        mc_trials=15,
+        seed=42,
+        modern_etfs_csv=csv_path,
+    )
+    assert "manifest.json" in written
+    assert "ds_modern_regimes.json" in written
+    assert "weights_modern_regimes.json" in written
+
+    manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
+    assert manifest["dataset_order"] == ["modern_regimes"]
+    assert manifest["datasets"]["modern_regimes"]["has_risk_free"] is True
+    assert manifest["datasets"]["modern_regimes"]["short_label"] == "Modern ETFs (9)"
+
+    ds_modern = json.loads(written["ds_modern_regimes.json"].read_text(encoding="utf-8"))
+    assert ds_modern["has_risk_free"] is True
+    assert ds_modern["n_periods"] == synth.n_periods
+    assert set(ds_modern["by_bps"].keys()) == {"0", "10"}
+    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 20
+
+
