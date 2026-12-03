@@ -12,13 +12,16 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Literal
 
 from src.data.json_functions import AlignedStockDataset
 from src.model.portfolio_oco import PortfolioStrategy
 
 _MIN_WEALTH = 1e-12
+_EULER_MASCHERONI = 0.5772156649015329
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_INV_SQRT_2 = 1.0 / math.sqrt(2.0)
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -127,6 +130,329 @@ def paired_t_test(
     t_stat = mean_diff / se
     p_val = student_t_two_sided_p_value(t_stat, float(n - 1))
     return t_stat, p_val
+
+
+def standard_normal_cdf(z: float) -> float:
+    """Compute the standard normal CDF ``Phi(z)`` accurately across both tails."""
+    if math.isnan(z):
+        raise ValueError("z must not be NaN.")
+    if math.isinf(z):
+        return 1.0 if z > 0.0 else 0.0
+    return 0.5 * math.erfc(-z * _INV_SQRT_2)
+
+
+def standard_normal_ppf(p: float) -> float:
+    """Compute the inverse standard normal CDF ``Phi^{-1}(p)`` to ~1e-15 accuracy.
+
+    Uses Peter J. Acklam's minimax rational approximation followed by one Halley
+    refinement step.
+    """
+    if not math.isfinite(p) or not (0.0 < p < 1.0):
+        raise ValueError(f"p must lie strictly inside (0, 1), got {p!r}.")
+
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    elif p <= p_high:
+        q = p - 0.5
+        r = q * q
+        x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
+    else:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        x = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+
+    # Single Halley polish for machine precision.
+    err = standard_normal_cdf(x) - p
+    pdf = _INV_SQRT_2PI * math.exp(-0.5 * x * x)
+    if pdf > 1e-300:
+        u = err / pdf
+        x -= u / (1.0 + 0.5 * x * u)
+    return x
+
+
+def newey_west_paired_t_test(
+    series_a: Sequence[float],
+    series_b: Sequence[float],
+    *,
+    max_lag: int | None = None,
+) -> tuple[float, float]:
+    """Two-sided paired t-test with Newey-West (1987/1994) Bartlett HAC standard errors.
+
+    When ``max_lag=0`` this reduces identically to :func:`paired_t_test`.
+    """
+    if len(series_a) != len(series_b):
+        raise ValueError(
+            f"Series must have identical length ({len(series_a)} vs {len(series_b)})."
+        )
+    n = len(series_a)
+    if n < 2:
+        raise ValueError(f"At least 2 paired observations are required, got {n}.")
+    if max_lag is not None and max_lag < 0:
+        raise ValueError(f"max_lag must be >= 0 when specified, got {max_lag!r}.")
+
+    diffs = [float(a) - float(b) for a, b in zip(series_a, series_b, strict=True)]
+    mean_diff = sum(diffs) / float(n)
+    centered = [d - mean_diff for d in diffs]
+
+    lag = (
+        min(n - 1, max(1, math.floor(4.0 * ((float(n) / 100.0) ** (2.0 / 9.0)))))
+        if max_lag is None and n > 2
+        else (0 if max_lag is None else min(n - 1, max_lag))
+    )
+
+    gamma0 = sum(u * u for u in centered) / float(n)
+    long_run_var = gamma0
+    for k in range(1, lag + 1):
+        weight = 1.0 - float(k) / float(lag + 1)
+        gamma_k = sum(centered[t] * centered[t - k] for t in range(k, n)) / float(n)
+        long_run_var += 2.0 * weight * gamma_k
+
+    # Finite-sample DOF correction so lag=0 matches exact sample variance.
+    long_run_var *= float(n) / float(n - 1)
+
+    if long_run_var <= 1e-30:
+        if abs(mean_diff) <= 1e-15:
+            return 0.0, 1.0
+        return math.copysign(math.inf, mean_diff), 0.0
+
+    se = math.sqrt(long_run_var / float(n))
+    t_stat = mean_diff / se
+    p_val = student_t_two_sided_p_value(t_stat, float(n - 1))
+    return t_stat, p_val
+
+
+def _daily_excess_returns(
+    returns: Sequence[float],
+    *,
+    risk_free_returns: Sequence[float] | None = None,
+    risk_free_annual: float = 0.0,
+    trading_days: int = 252,
+) -> list[float]:
+    n = len(returns)
+    if risk_free_returns is not None:
+        if len(risk_free_returns) != n:
+            raise ValueError(
+                f"risk_free_returns length ({len(risk_free_returns)}) must match returns ({n})."
+            )
+        return [float(r) - float(rf) for r, rf in zip(returns, risk_free_returns, strict=True)]
+    rf_daily = risk_free_annual / float(trading_days)
+    return [float(r) - rf_daily for r in returns]
+
+
+def probabilistic_sharpe_ratio(
+    returns: Sequence[float],
+    *,
+    sr_benchmark_daily: float = 0.0,
+    risk_free_returns: Sequence[float] | None = None,
+    risk_free_annual: float = 0.0,
+    trading_days: int = 252,
+    adjust_autocorrelation: bool = True,
+) -> float:
+    """Probabilistic Sharpe Ratio (Bailey & Lopez de Prado 2012/2014).
+
+    Operates on **non-annualized daily** Sharpe ratios and **raw Pearson kurtosis**
+    (3.0 for Normal), with optional Lo (2002) AR(1) variance adjustment for serial
+    correlation.
+    """
+    n = len(returns)
+    if n < 3:
+        return 0.5
+    if not math.isfinite(sr_benchmark_daily):
+        raise ValueError(f"sr_benchmark_daily must be finite, got {sr_benchmark_daily!r}.")
+
+    excess = _daily_excess_returns(
+        returns,
+        risk_free_returns=risk_free_returns,
+        risk_free_annual=risk_free_annual,
+        trading_days=trading_days,
+    )
+    mean_ex = sum(excess) / float(n)
+    centered = [x - mean_ex for x in excess]
+    m2_pop = sum(u * u for u in centered) / float(n)
+    if m2_pop <= 1e-30:
+        if mean_ex > sr_benchmark_daily + 1e-15:
+            return 1.0
+        if mean_ex < sr_benchmark_daily - 1e-15:
+            return 0.0
+        return 0.5
+
+    std_sample = math.sqrt(m2_pop * float(n) / float(n - 1))
+    sr_daily = mean_ex / std_sample
+
+    std_pop = math.sqrt(m2_pop)
+    m3_pop = sum(u * u * u for u in centered) / float(n)
+    m4_pop = sum((u * u) * (u * u) for u in centered) / float(n)
+    skew = m3_pop / (std_pop ** 3)
+    kurtosis_raw = m4_pop / (m2_pop * m2_pop)
+
+    var_term = 1.0 - skew * sr_daily + 0.25 * (kurtosis_raw - 1.0) * (sr_daily * sr_daily)
+    var_term = max(var_term, 1e-12)
+
+    if adjust_autocorrelation and n >= 10:
+        denom_ac = sum(u * u for u in centered)
+        if denom_ac > 1e-30:
+            rho1 = sum(centered[t] * centered[t - 1] for t in range(1, n)) / denom_ac
+            rho1 = max(-0.95, min(0.95, rho1))
+            var_term *= (1.0 + rho1) / (1.0 - rho1)
+
+    se_sr = math.sqrt(var_term / float(n - 1))
+    z_stat = (sr_daily - sr_benchmark_daily) / se_sr
+    return standard_normal_cdf(z_stat)
+
+
+def effective_independent_trials(return_series_list: Sequence[Sequence[float]]) -> float:
+    """Compute effective independent trials ``N_eff = K^2 / sum_{i,j} rho_{ij}^2``.
+
+    Equals the Frobenius / eigenvalue participation ratio ``(sum lambda_i)^2 / sum lambda_i^2``
+    of the cross-strategy correlation matrix: 1.0 for identical strategies and ``K`` for
+    mutually orthogonal strategies.
+    """
+    k = len(return_series_list)
+    if k == 0:
+        raise ValueError("return_series_list must be non-empty.")
+    if k == 1:
+        return 1.0
+
+    n = len(return_series_list[0])
+    if n < 2:
+        return 1.0
+    if any(len(s) != n for s in return_series_list):
+        raise ValueError("All return series must have identical length.")
+
+    normalized: list[list[float] | None] = []
+    for series in return_series_list:
+        vals = [float(x) for x in series]
+        mean = sum(vals) / float(n)
+        centered = [v - mean for v in vals]
+        norm = math.sqrt(sum(u * u for u in centered))
+        if norm <= 1e-15:
+            normalized.append(None)
+        else:
+            normalized.append([u / norm for u in centered])
+
+    frob_sq = float(k)  # Diagonal entries rho_{ii}^2 == 1
+    for i in range(k):
+        vec_i = normalized[i]
+        if vec_i is None:
+            continue
+        for j in range(i + 1, k):
+            vec_j = normalized[j]
+            if vec_j is None:
+                continue
+            rho = sum(a * b for a, b in zip(vec_i, vec_j, strict=True))
+            rho = max(-1.0, min(1.0, rho))
+            frob_sq += 2.0 * rho * rho
+
+    n_eff = float(k * k) / frob_sq
+    return max(1.0, min(float(k), n_eff))
+
+
+def deflated_sharpe_ratio(
+    returns: Sequence[float],
+    *,
+    sr_variance_daily: float,
+    n_trials_eff: float,
+    risk_free_returns: Sequence[float] | None = None,
+    risk_free_annual: float = 0.0,
+    trading_days: int = 252,
+    adjust_autocorrelation: bool = True,
+) -> float:
+    """Deflated Sharpe Ratio (Bailey & Lopez de Prado 2014) using effective trials ``N_eff``."""
+    if not math.isfinite(sr_variance_daily) or sr_variance_daily < 0.0:
+        raise ValueError(
+            f"sr_variance_daily must be finite and >= 0, got {sr_variance_daily!r}."
+        )
+    if not math.isfinite(n_trials_eff) or n_trials_eff < 1.0:
+        raise ValueError(f"n_trials_eff must be finite and >= 1.0, got {n_trials_eff!r}.")
+
+    if n_trials_eff <= 1.0 + 1e-12 or sr_variance_daily <= 1e-30:
+        sr_star_daily = 0.0
+    else:
+        p1 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / n_trials_eff))
+        p2 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / (math.e * n_trials_eff)))
+        z_max = (1.0 - _EULER_MASCHERONI) * standard_normal_ppf(
+            p1
+        ) + _EULER_MASCHERONI * standard_normal_ppf(p2)
+        sr_star_daily = math.sqrt(sr_variance_daily) * max(0.0, z_max)
+
+    return probabilistic_sharpe_ratio(
+        returns,
+        sr_benchmark_daily=sr_star_daily,
+        risk_free_returns=risk_free_returns,
+        risk_free_annual=risk_free_annual,
+        trading_days=trading_days,
+        adjust_autocorrelation=adjust_autocorrelation,
+    )
+
+
+def adjust_p_values_fdr(
+    p_values: Sequence[float],
+    *,
+    method: Literal["bh", "by"] = "bh",
+) -> list[float]:
+    """Compute Benjamini-Hochberg (``'bh'``) or Benjamini-Yekutieli (``'by'``) FDR q-values."""
+    if method not in {"bh", "by"}:
+        raise ValueError(f"method must be 'bh' or 'by', got {method!r}.")
+    m = len(p_values)
+    if m == 0:
+        return []
+
+    clean_p: list[float] = []
+    for p in p_values:
+        val = float(p)
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise ValueError(f"All p-values must be finite in [0, 1], got {p!r}.")
+        clean_p.append(val)
+
+    c_m = 1.0 if method == "bh" else sum(1.0 / float(k) for k in range(1, m + 1))
+    order = sorted(range(m), key=clean_p.__getitem__)
+    q_ordered = [0.0] * m
+    running_min = 1.0
+    for rank_rev in range(m, 0, -1):
+        orig_idx = order[rank_rev - 1]
+        raw_q = (float(m) * c_m / float(rank_rev)) * clean_p[orig_idx]
+        running_min = min(running_min, raw_q)
+        q_ordered[orig_idx] = min(1.0, max(0.0, running_min))
+    return q_ordered
 
 
 def simulate_random_choice_baseline(
@@ -358,6 +684,13 @@ class PortfolioMetrics:
     paired_t_stat_vs_ew: float | None
     paired_p_value_vs_ew: float | None
     mc_random_p_value: float | None
+    newey_west_t_stat_vs_ew: float | None = None
+    newey_west_p_value_vs_ew: float | None = None
+    bh_q_value_vs_ew: float | None = None
+    by_q_value_vs_ew: float | None = None
+    probabilistic_sharpe_ratio: float | None = None
+    deflated_sharpe_ratio: float | None = None
+    effective_trials: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a JSON-compatible dictionary."""
@@ -466,10 +799,22 @@ def compute_portfolio_metrics(
     excess_vs_ew: float | None = None
     paired_t: float | None = None
     paired_p: float | None = None
+    nw_t: float | None = None
+    nw_p: float | None = None
     if equal_weight_result is not None and n >= 2:
         ew_return = equal_weight_result.cumulative_net_returns[-1]
         excess_vs_ew = cum_net - ew_return
         paired_t, paired_p = paired_t_test(net_rets, equal_weight_result.net_returns)
+        nw_t, nw_p = newey_west_paired_t_test(net_rets, equal_weight_result.net_returns)
+
+    psr_val = probabilistic_sharpe_ratio(
+        net_rets,
+        sr_benchmark_daily=0.0,
+        risk_free_returns=resolved_rf,
+        risk_free_annual=risk_free_annual,
+        trading_days=trading_days,
+        adjust_autocorrelation=True,
+    )
 
     mc_p_val: float | None = None
     if mc_random_cum_returns is not None and len(mc_random_cum_returns) > 0:
@@ -499,4 +844,107 @@ def compute_portfolio_metrics(
         paired_t_stat_vs_ew=paired_t,
         paired_p_value_vs_ew=paired_p,
         mc_random_p_value=mc_p_val,
+        newey_west_t_stat_vs_ew=nw_t,
+        newey_west_p_value_vs_ew=nw_p,
+        probabilistic_sharpe_ratio=psr_val,
     )
+
+
+def apply_multiple_testing_adjustments(
+    results: Sequence[BacktestResult],
+    metrics_list: Sequence[PortfolioMetrics],
+    *,
+    benchmark_name: str = "equal_weight",
+    trading_days: int = 252,
+    risk_free_annual: float = 0.0,
+) -> list[PortfolioMetrics]:
+    """Populate family-level DSR (using ``N_eff``) and BH/BY FDR q-values.
+
+    Excludes ``benchmark_name`` from the tested hypothesis set (``m = K - 1``) so
+    the passive reference strategy never inflates false-discovery adjustments.
+    """
+    if len(results) != len(metrics_list):
+        raise ValueError(
+            f"results ({len(results)}) and metrics_list ({len(metrics_list)}) must match."
+        )
+    if not results:
+        return []
+
+    tested_indices = [
+        idx
+        for idx, m in enumerate(metrics_list)
+        if m.strategy_name != benchmark_name
+    ]
+    if not tested_indices:
+        return list(metrics_list)
+
+    tested_returns = [results[idx].net_returns for idx in tested_indices]
+    n_eff = effective_independent_trials(tested_returns)
+
+    # Compute cross-sectional variance of daily Sharpe ratios across tested strategies.
+    daily_srs: list[float] = []
+    sqrt_td = math.sqrt(float(trading_days))
+    for idx in tested_indices:
+        daily_srs.append(metrics_list[idx].sharpe_ratio / sqrt_td)
+
+    if len(daily_srs) >= 2:
+        mean_sr = sum(daily_srs) / float(len(daily_srs))
+        sr_var_daily = sum((s - mean_sr) ** 2 for s in daily_srs) / float(len(daily_srs) - 1)
+    else:
+        sr_var_daily = 0.0
+
+    # Collect Newey-West HAC p-values (fallback to IID paired p-value) for non-benchmark tests.
+    fdr_indices: list[int] = []
+    raw_p_vals: list[float] = []
+    for idx in tested_indices:
+        m = metrics_list[idx]
+        p_val = (
+            m.newey_west_p_value_vs_ew
+            if m.newey_west_p_value_vs_ew is not None
+            else m.paired_p_value_vs_ew
+        )
+        if p_val is not None:
+            fdr_indices.append(idx)
+            raw_p_vals.append(p_val)
+
+    bh_map: dict[int, float] = {}
+    by_map: dict[int, float] = {}
+    if raw_p_vals:
+        bh_vals = adjust_p_values_fdr(raw_p_vals, method="bh")
+        by_vals = adjust_p_values_fdr(raw_p_vals, method="by")
+        for idx, q_bh, q_by in zip(fdr_indices, bh_vals, by_vals, strict=True):
+            bh_map[idx] = q_bh
+            by_map[idx] = q_by
+
+    updated: list[PortfolioMetrics] = []
+    for idx, m in enumerate(metrics_list):
+        if m.strategy_name == benchmark_name:
+            updated.append(
+                replace(
+                    m,
+                    effective_trials=n_eff,
+                    deflated_sharpe_ratio=m.probabilistic_sharpe_ratio,
+                )
+            )
+            continue
+
+        res = results[idx]
+        dsr_val = deflated_sharpe_ratio(
+            res.net_returns,
+            sr_variance_daily=sr_var_daily,
+            n_trials_eff=n_eff,
+            risk_free_returns=res.risk_free_returns,
+            risk_free_annual=risk_free_annual,
+            trading_days=trading_days,
+            adjust_autocorrelation=True,
+        )
+        updated.append(
+            replace(
+                m,
+                bh_q_value_vs_ew=bh_map.get(idx),
+                by_q_value_vs_ew=by_map.get(idx),
+                deflated_sharpe_ratio=dsr_val,
+                effective_trials=n_eff,
+            )
+        )
+    return updated

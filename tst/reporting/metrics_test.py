@@ -214,3 +214,101 @@ def test_drifted_turnover_and_transaction_cost_accounting() -> None:
     assert 0.0 < metrics.mc_random_p_value <= 1.0
     assert metrics.paired_p_value_vs_ew is not None
     assert 0.0 <= metrics.paired_p_value_vs_ew <= 1.0
+    assert metrics.newey_west_p_value_vs_ew is not None
+    assert 0.0 <= metrics.newey_west_p_value_vs_ew <= 1.0
+    assert metrics.probabilistic_sharpe_ratio is not None
+    assert 0.0 <= metrics.probabilistic_sharpe_ratio <= 1.0
+
+
+def test_normal_cdf_and_ppf_precision() -> None:
+    from src.reporting.metrics import standard_normal_cdf, standard_normal_ppf
+
+    assert standard_normal_cdf(0.0) == pytest.approx(0.5, abs=1e-15)
+    assert standard_normal_cdf(1.959963984540054) == pytest.approx(0.975, abs=1e-12)
+    for p in (1e-6, 0.001, 0.025, 0.1, 0.5, 0.9, 0.975, 0.999, 1.0 - 1e-6):
+        z = standard_normal_ppf(p)
+        assert standard_normal_cdf(z) == pytest.approx(p, abs=1e-12)
+
+
+def test_newey_west_hac_reduces_to_paired_at_lag0_and_widens_on_ar1() -> None:
+    import random
+
+    from src.reporting.metrics import newey_west_paired_t_test
+
+    rng = random.Random(123)
+    # Build strongly positively autocorrelated excess series d_t = 0.75 * d_{t-1} + eps_t + 0.001
+    diffs: list[float] = []
+    val = 0.0
+    for _ in range(300):
+        val = 0.75 * val + rng.gauss(0.001, 0.01)
+        diffs.append(val)
+    zeros = [0.0] * len(diffs)
+
+    t_iid, p_iid = paired_t_test(diffs, zeros)
+    t_lag0, p_lag0 = newey_west_paired_t_test(diffs, zeros, max_lag=0)
+    assert t_lag0 == pytest.approx(t_iid, rel=1e-12)
+    assert p_lag0 == pytest.approx(p_iid, rel=1e-12)
+
+    t_hac, p_hac = newey_west_paired_t_test(diffs, zeros)
+    # Positive autocorrelation inflates long-run variance, reducing |t| vs IID t-test.
+    assert abs(t_hac) < abs(t_iid)
+    assert p_hac > p_iid
+
+
+def test_psr_dsr_effective_trials_and_fdr_properties() -> None:
+    import random
+
+    from src.reporting.metrics import (
+        adjust_p_values_fdr,
+        apply_multiple_testing_adjustments,
+        deflated_sharpe_ratio,
+        effective_independent_trials,
+        probabilistic_sharpe_ratio,
+    )
+
+    # 1. Exact effective independent trials bounds: identical -> 1.0, orthogonal -> K.
+    s1 = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+    s2 = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
+    s3 = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]
+    assert effective_independent_trials([s1, s1, s1, s1]) == pytest.approx(1.0, abs=1e-12)
+    assert effective_independent_trials([s1, s2, s3]) == pytest.approx(3.0, abs=1e-12)
+
+    # 2. PSR on positive-mean Gaussian returns > 0.95; DSR decreases as N_eff grows.
+    rng = random.Random(99)
+    rets = [rng.gauss(0.0015, 0.01) for _ in range(500)]
+    psr = probabilistic_sharpe_ratio(rets, adjust_autocorrelation=False)
+    assert psr > 0.95
+    dsr_1 = deflated_sharpe_ratio(
+        rets, sr_variance_daily=0.002, n_trials_eff=1.0, adjust_autocorrelation=False
+    )
+    dsr_5 = deflated_sharpe_ratio(
+        rets, sr_variance_daily=0.002, n_trials_eff=5.0, adjust_autocorrelation=False
+    )
+    dsr_20 = deflated_sharpe_ratio(
+        rets, sr_variance_daily=0.002, n_trials_eff=20.0, adjust_autocorrelation=False
+    )
+    assert dsr_1 == pytest.approx(psr, rel=1e-12)
+    assert dsr_20 < dsr_5 < dsr_1
+
+    # 3. BH and BY FDR monotonicity and BY >= BH conservatism.
+    p_vals = [0.005, 0.02, 0.04, 0.50]
+    q_bh = adjust_p_values_fdr(p_vals, method="bh")
+    q_by = adjust_p_values_fdr(p_vals, method="by")
+    assert q_bh == pytest.approx([0.02, 0.04, 0.05333333333333334, 0.50], rel=1e-12)
+    for qb, qy, p in zip(q_bh, q_by, p_vals, strict=True):
+        assert p <= qb <= qy <= 1.0
+
+    # 4. apply_multiple_testing_adjustments excludes equal_weight from FDR q-values.
+    ds = _make_synthetic_dataset([(0.01, -0.005, 0.002)] * 30 + [(-0.005, 0.02, 0.003)] * 30)
+    ew_res = run_portfolio_backtest(EqualWeightPortfolio(), ds)
+    alt_res = run_portfolio_backtest(ExponentiatedGradientPortfolio(eta=0.5), ds)
+    m_ew = compute_portfolio_metrics(ew_res, dataset=ds, equal_weight_result=ew_res)
+    m_alt = compute_portfolio_metrics(alt_res, dataset=ds, equal_weight_result=ew_res)
+    adjusted = apply_multiple_testing_adjustments([ew_res, alt_res], [m_ew, m_alt])
+    assert adjusted[0].bh_q_value_vs_ew is None
+    assert adjusted[0].by_q_value_vs_ew is None
+    assert adjusted[1].bh_q_value_vs_ew is not None
+    assert adjusted[1].by_q_value_vs_ew is not None
+    assert adjusted[1].deflated_sharpe_ratio is not None
+    assert adjusted[1].effective_trials == pytest.approx(1.0, abs=1e-12)
+

@@ -22,6 +22,7 @@ from src.model.portfolio_oco import (
 from src.reporting.metrics import (
     BacktestResult,
     PortfolioMetrics,
+    apply_multiple_testing_adjustments,
     compute_portfolio_metrics,
     run_portfolio_backtest,
     simulate_random_choice_baseline,
@@ -278,8 +279,10 @@ def run_dataset_benchmark(
     written_files: list[str] = []
     out_path = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
 
+    ordered_results: list[BacktestResult] = []
     for key, _ in strategies:
         res = results_by_key[key]
+        ordered_results.append(res)
         metrics = compute_portfolio_metrics(
             res,
             dataset=dataset,
@@ -293,6 +296,12 @@ def run_dataset_benchmark(
                 res,
             )
             written_files.append(csv_path.name)
+
+    metrics_list = apply_multiple_testing_adjustments(
+        ordered_results,
+        metrics_list,
+        benchmark_name="equal_weight",
+    )
 
     # Epsilon-greedy multi-epsilon sweep CSV
     sweep_results: list[tuple[float, BacktestResult]] = []
