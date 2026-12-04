@@ -31,11 +31,39 @@ export function fmtEVal(val) {
   return `${val.toFixed(2)}×`;
 }
 
-export function decodeTrace(rawInt, scale = 10000) {
+export function decodeTrace(rawInt, scale = 10000, isDelta = false) {
   const n = rawInt ? rawInt.length : 0;
   const out = new Float64Array(n);
+  if (isDelta) {
+    let acc = 0;
+    for (let i = 0; i < n; i += 1) {
+      acc += rawInt[i];
+      out[i] = acc / scale;
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      out[i] = rawInt[i] / scale;
+    }
+  }
+  return out;
+}
+
+/**
+ * Reconstruct daily risk-free returns from delta-encoded annualized basis points
+ * (``rf_ann_bps_delta``) matching backend ``AlignedStockDataset`` conventions.
+ */
+export function decodeRiskFreeDaily(rfAnnBpsDelta, tradingDays = 252) {
+  if (!Array.isArray(rfAnnBpsDelta) || rfAnnBpsDelta.length === 0) {
+    return null;
+  }
+  const n = rfAnnBpsDelta.length;
+  const out = new Float64Array(n);
+  const invTd = 1.0 / tradingDays;
+  let accBps = 0;
   for (let i = 0; i < n; i += 1) {
-    out[i] = rawInt[i] / scale;
+    accBps += rfAnnBpsDelta[i];
+    const ann = Math.max(-0.9999, accBps / 10000.0);
+    out[i] = Math.pow(1.0 + ann, invTd) - 1.0;
   }
   return out;
 }
@@ -64,7 +92,11 @@ export function computeDrawdownSeries(cumTrace) {
   return dd;
 }
 
-export function computeRollingSharpeSeries(cumTrace, windowSize = 63) {
+export function computeRollingSharpeSeries(
+  cumTrace,
+  windowSize = 63,
+  rfDaily = null,
+) {
   const daily = computeDailyReturns(cumTrace);
   const n = daily.length;
   const sharpe = new Float64Array(n);
@@ -73,11 +105,14 @@ export function computeRollingSharpeSeries(cumTrace, windowSize = 63) {
   let sumSq = 0;
 
   for (let i = 0; i < n; i += 1) {
-    const r = daily[i];
+    const rf = rfDaily && i < rfDaily.length ? rfDaily[i] : 0.0;
+    const r = daily[i] - rf;
     sum += r;
     sumSq += r * r;
     if (i >= windowSize) {
-      const old = daily[i - windowSize];
+      const oldRf =
+        rfDaily && i - windowSize < rfDaily.length ? rfDaily[i - windowSize] : 0.0;
+      const old = daily[i - windowSize] - oldRf;
       sum -= old;
       sumSq -= old * old;
     }
@@ -117,7 +152,11 @@ export function computeNumeraireEProcess(cumTrace, ewCumTrace, startIdx = 0) {
   return out;
 }
 
-export function computeWindowMetrics(dailyReturns, ewDailyReturns = null) {
+export function computeWindowMetrics(
+  dailyReturns,
+  ewDailyReturns = null,
+  rfDaily = null,
+) {
   const n = dailyReturns.length;
   if (n === 0) {
     return {
@@ -135,12 +174,15 @@ export function computeWindowMetrics(dailyReturns, ewDailyReturns = null) {
   let peak = 1.0;
   let maxDd = 0.0;
   let sum = 0.0;
+  let sumEx = 0.0;
   let ewWealth = 1.0;
   let maxE = 1.0;
 
   for (let i = 0; i < n; i += 1) {
     const r = dailyReturns[i];
+    const rf = rfDaily && i < rfDaily.length ? rfDaily[i] : 0.0;
     sum += r;
+    sumEx += r - rf;
     wealth *= Math.max(1e-9, 1.0 + r);
     if (wealth > peak) peak = wealth;
     const dd = peak > 0 ? 1.0 - wealth / peak : 1.0;
@@ -154,15 +196,22 @@ export function computeWindowMetrics(dailyReturns, ewDailyReturns = null) {
   }
 
   const mean = sum / n;
+  const meanEx = sumEx / n;
   let varSum = 0.0;
+  let varExSum = 0.0;
   for (let i = 0; i < n; i += 1) {
-    const d = dailyReturns[i] - mean;
+    const r = dailyReturns[i];
+    const rf = rfDaily && i < rfDaily.length ? rfDaily[i] : 0.0;
+    const d = r - mean;
+    const dEx = r - rf - meanEx;
     varSum += d * d;
+    varExSum += dEx * dEx;
   }
   const std = n > 1 ? Math.sqrt(varSum / (n - 1)) : 0.0;
+  const stdEx = n > 1 ? Math.sqrt(varExSum / (n - 1)) : 0.0;
   const sqrt252 = Math.sqrt(252);
   const vol = std * sqrt252;
-  const sharpe = std > 1e-10 ? (mean / std) * sqrt252 : 0.0;
+  const sharpe = stdEx > 1e-10 ? (meanEx / stdEx) * sqrt252 : 0.0;
   const netReturn = wealth - 1.0;
   const cagr = wealth > 0 ? Math.pow(wealth, 252 / n) - 1.0 : -1.0;
   const numeraireE = ewDailyReturns ? wealth / Math.max(1e-9, ewWealth) : 1.0;
@@ -208,6 +257,7 @@ export function synthesizeCustomBlend(
   mode = "daily_rebal",
   startIdx = 0,
   endIdx = null,
+  rfDailyFull = null,
 ) {
   const normalized = normalizeAllocations(slots);
   const ewTrace = getTraceFn("equal_weight");
@@ -229,6 +279,11 @@ export function synthesizeCustomBlend(
     ewDaily[i] = ewFullDaily[sIdx + i];
     ewCum[i] = Math.max(1e-9, 1.0 + ewTrace[sIdx + i]) / ewBase - 1.0;
   }
+
+  const rfWin =
+    rfDailyFull && rfDailyFull.length >= eIdx + 1
+      ? rfDailyFull.subarray(sIdx, eIdx + 1)
+      : null;
 
   const components = normalized.map((slot) => {
     const tr = getTraceFn(slot.id);
@@ -276,8 +331,8 @@ export function synthesizeCustomBlend(
     }
   }
 
-  const metrics = computeWindowMetrics(blendDaily, ewDaily);
-  const ewMetrics = computeWindowMetrics(ewDaily, ewDaily);
+  const metrics = computeWindowMetrics(blendDaily, ewDaily, rfWin);
+  const ewMetrics = computeWindowMetrics(ewDaily, ewDaily, rfWin);
 
   return {
     startIdx: sIdx,
@@ -289,6 +344,7 @@ export function synthesizeCustomBlend(
     blendDaily,
     ewCum,
     ewDaily,
+    rfWin,
     metrics,
     ewMetrics,
   };
@@ -325,7 +381,13 @@ function quantileSorted(sortedArr, q) {
 export function runStationaryBlockBootstrap(
   focalDaily,
   ewDaily,
-  { nPaths = 200, meanBlockLength = 10, seed = 20260401, minObs = 40 } = {},
+  {
+    nPaths = 200,
+    meanBlockLength = 10,
+    seed = 20260401,
+    minObs = 40,
+    rfDaily = null,
+  } = {},
 ) {
   const n = Math.min(focalDaily.length, ewDaily.length);
   if (n < minObs) {
@@ -369,6 +431,7 @@ export function runStationaryBlockBootstrap(
   let beatEwCount = 0;
   let dd20Count = 0;
   const sqrt252 = Math.sqrt(252);
+  const hasRf = rfDaily && rfDaily.length >= n;
 
   for (let p = 0; p < nPaths; p += 1) {
     let idx = Math.floor(rand() * n);
@@ -376,8 +439,8 @@ export function runStationaryBlockBootstrap(
     let wE = 1.0;
     let peakF = 1.0;
     let maxDdF = 0.0;
-    let sumR = 0.0;
-    let sumR2 = 0.0;
+    let sumEx = 0.0;
+    let sumEx2 = 0.0;
 
     for (let t = 0; t < n; t += 1) {
       if (t > 0) {
@@ -391,8 +454,9 @@ export function runStationaryBlockBootstrap(
 
       const rF = focalDaily[idx];
       const rE = ewDaily[idx];
-      sumR += rF;
-      sumR2 += rF * rF;
+      const exF = hasRf ? rF - rfDaily[idx] : rF;
+      sumEx += exF;
+      sumEx2 += exF * exF;
 
       wF *= Math.max(1e-9, 1.0 + rF);
       wE *= Math.max(1e-9, 1.0 + rE);
@@ -409,8 +473,8 @@ export function runStationaryBlockBootstrap(
 
     terminalFocal[p] = wF - 1.0;
     terminalMaxDd[p] = maxDdF;
-    const mean = sumR / n;
-    const varNum = Math.max(0.0, sumR2 - n * mean * mean);
+    const mean = sumEx / n;
+    const varNum = Math.max(0.0, sumEx2 - n * mean * mean);
     const std = n > 1 ? Math.sqrt(varNum / (n - 1)) : 0.0;
     terminalSharpe[p] = std > 1e-10 ? (mean / std) * sqrt252 : 0.0;
 

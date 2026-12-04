@@ -17,6 +17,7 @@ import {
   computeDrawdownSeries,
   computeNumeraireEProcess,
   computeRollingSharpeSeries,
+  decodeRiskFreeDaily,
   decodeTrace,
   fmtEVal,
   fmtNum,
@@ -39,6 +40,7 @@ const state = {
   strategyMetaById: new Map(),
   datasetCache: new Map(), // dsId -> ds JSON
   weightsCache: new Map(), // dsId -> weights JSON
+  rfDailyCache: new Map(), // dsId -> Float64Array | null
   decodedTraceCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   drawdownCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   rollingSharpeCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
@@ -123,6 +125,20 @@ function getCurrentSnapshot() {
   return ds.by_bps[state.bps] || ds.by_bps[ds.default_bps] || null;
 }
 
+function getRiskFreeDaily(dsId) {
+  if (state.rfDailyCache.has(dsId)) {
+    return state.rfDailyCache.get(dsId);
+  }
+  const ds = state.datasetCache.get(dsId);
+  if (!ds || !ds.rf_ann_bps_delta) {
+    state.rfDailyCache.set(dsId, null);
+    return null;
+  }
+  const decoded = decodeRiskFreeDaily(ds.rf_ann_bps_delta, 252);
+  state.rfDailyCache.set(dsId, decoded);
+  return decoded;
+}
+
 function getDecodedTrace(dsId, bpsKey, strategyId) {
   const cacheKey = `${dsId}:${bpsKey}:${strategyId}`;
   if (state.decodedTraceCache.has(cacheKey)) {
@@ -132,7 +148,13 @@ function getDecodedTrace(dsId, bpsKey, strategyId) {
   if (!ds) return new Float64Array(0);
   const snap = ds.by_bps[bpsKey];
   if (!snap) return new Float64Array(0);
-  const out = decodeTrace(snap.traces_bps[strategyId], ds.trace_scale || 10000);
+  const scale = ds.trace_scale || 10000;
+  let out;
+  if (snap.traces_delta_bps && snap.traces_delta_bps[strategyId]) {
+    out = decodeTrace(snap.traces_delta_bps[strategyId], scale, true);
+  } else {
+    out = decodeTrace(snap.traces_bps?.[strategyId], scale, false);
+  }
   state.decodedTraceCache.set(cacheKey, out);
   return out;
 }
@@ -151,6 +173,7 @@ function getRollingSharpeSeries(dsId, bpsKey, strategyId, windowSize = 63) {
   const sr = computeRollingSharpeSeries(
     getDecodedTrace(dsId, bpsKey, strategyId),
     windowSize,
+    getRiskFreeDaily(dsId),
   );
   state.rollingSharpeCache.set(key, sr);
   return sr;
@@ -560,6 +583,7 @@ function renderQuantLab(rebuildControls = false) {
     zoomRange: state.zoomRange,
     manifest: state.manifest,
     getTrace: getDecodedTrace,
+    rfDaily: getRiskFreeDaily(ds.id),
   });
   renderQuantLabReadout(state.quantLab, dom);
   renderChart();

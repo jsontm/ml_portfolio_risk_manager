@@ -62,7 +62,7 @@ function resolveValidSlots(slots, strategyList) {
 
 export function computeQuantLabData(
   ql,
-  { ds, bps, zoomRange, manifest, getTrace },
+  { ds, bps, zoomRange, manifest, getTrace, rfDaily = null },
 ) {
   if (!ds || !manifest) return { blend: null, boot: null };
   const n = ds.dates.length;
@@ -77,6 +77,7 @@ export function computeQuantLabData(
     ql.rebalMode,
     startIdx,
     endIdx,
+    rfDaily,
   );
   ql.lastBlend = blend;
 
@@ -97,11 +98,16 @@ export function computeQuantLabData(
         focalDaily = fullFocal.subarray(startIdx, endIdx + 1);
         ewDaily = fullEw.subarray(startIdx, endIdx + 1);
       }
+      const rfWin =
+        rfDaily && rfDaily.length >= endIdx + 1
+          ? rfDaily.subarray(startIdx, endIdx + 1)
+          : null;
       ql.lastBoot = runStationaryBlockBootstrap(focalDaily, ewDaily, {
         nPaths: ql.nPaths,
         meanBlockLength: ql.meanBlockLength,
         seed: ql.seed,
         minObs: 40,
+        rfDaily: rfWin,
       });
       ql.bootCacheKey = cacheKey;
     }

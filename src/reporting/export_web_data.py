@@ -1,10 +1,12 @@
 """Export compact chunked JSON datasets powering the interactive web backtest explorer.
 
 Uses Python stdlib only (zero external dependencies). Supports two modes:
-  1. **Chunked v2 bundle** (default, ``schema_version: 2``): writes ``manifest.json``,
+  1. **Chunked v3 bundle** (default, ``schema_version: 3``): writes ``manifest.json``,
      lazy-loaded per-dataset ``ds_<id>.json`` files across multiple honest backend
-     transaction-cost presets (default ``0, 10, 25, 50 bps``), and on-demand weekly-quantized
-     ``weights_<id>.json`` allocation timelines (Top-6 assets + Other + Cash).
+     transaction-cost presets (default ``0, 10, 25, 50 bps``) using lossless integer
+     first-difference delta-bps encoding (``traces_delta_bps``) plus optional
+     delta-encoded annualized risk-free yields (``rf_ann_bps_delta``), and on-demand
+     weekly-quantized ``weights_<id>.json`` allocation timelines (Top-6 + Other + Cash).
   2. **Legacy single-file JSON** (``--output <file>``, ``schema_version: 1``): reads
      pre-generated CSVs and ``summary_report.json`` for backward-compatible tooling.
 """
@@ -42,6 +44,87 @@ from src.reporting.metrics import (
 DEFAULT_WEB_DATA_DIR: Path = REPO_ROOT / "web" / "data"
 DEFAULT_WEB_DATA_PATH: Path = DEFAULT_WEB_DATA_DIR / "backtest_explorer.json"
 DEFAULT_BPS_PRESETS: tuple[float, ...] = (0.0, 10.0, 25.0, 50.0)
+BUNDLE_SCHEMA_VERSION: int = 3
+
+# Hard static JSON payload budgets (bytes) verified in unit tests and GitHub Pages CI.
+PAYLOAD_BUDGETS_BYTES: dict[str, int] = {
+    "manifest.json": 30_000,
+    "ds_big.json": 614_400,  # 600 KiB
+    "ds_increasing.json": 614_400,  # 600 KiB
+    "ds_mixed.json": 614_400,  # 600 KiB
+    "ds_modern_regimes.json": 1_220_000,  # 1.22 MB
+}
+WEIGHTS_PAYLOAD_BUDGET_BYTES: int = 350_000
+
+
+def encode_delta_bps(values: Sequence[float], *, scale: float = 10_000.0) -> list[int]:
+    """Encode cumulative return series as lossless integer first-difference basis points."""
+    prev = 0
+    deltas: list[int] = []
+    for val in values:
+        cur = round(float(val) * scale)
+        deltas.append(cur - prev)
+        prev = cur
+    return deltas
+
+
+def decode_delta_bps(deltas: Sequence[int], *, scale: float = 10_000.0) -> list[float]:
+    """Reconstruct exact cumulative return series from integer delta-bps first differences."""
+    acc = 0
+    out: list[float] = []
+    for d in deltas:
+        acc += int(d)
+        out.append(float(acc) / scale)
+    return out
+
+
+def encode_rf_ann_bps_delta(
+    rf_daily: Sequence[float],
+    *,
+    trading_days: int = 252,
+) -> list[int]:
+    """Encode daily risk-free returns as delta-encoded annualized integer basis points."""
+    prev = 0
+    deltas: list[int] = []
+    td = float(trading_days)
+    for r_d in rf_daily:
+        ann_bps = round((((1.0 + float(r_d)) ** td) - 1.0) * 10_000.0)
+        deltas.append(ann_bps - prev)
+        prev = ann_bps
+    return deltas
+
+
+def decode_rf_ann_bps_delta(
+    deltas: Sequence[int],
+    *,
+    trading_days: int = 252,
+) -> list[float]:
+    """Reconstruct daily risk-free returns from delta-encoded annualized basis points."""
+    acc = 0
+    out: list[float] = []
+    inv_td = 1.0 / float(trading_days)
+    for d in deltas:
+        acc += int(d)
+        ann = max(-0.9999, float(acc) / 10_000.0)
+        out.append(((1.0 + ann) ** inv_td) - 1.0)
+    return out
+
+
+def verify_bundle_budgets(written_paths: Mapping[str, Path]) -> dict[str, int]:
+    """Verify static JSON bundle sizes against hard payload ceilings; raise on breach."""
+    sizes: dict[str, int] = {}
+    violations: list[str] = []
+    for fname, fpath in sorted(written_paths.items()):
+        size = fpath.stat().st_size
+        sizes[fname] = size
+        limit = PAYLOAD_BUDGETS_BYTES.get(fname)
+        if limit is None and fname.startswith("weights_") and fname.endswith(".json"):
+            limit = WEIGHTS_PAYLOAD_BUDGET_BYTES
+        if limit is not None and size > limit:
+            violations.append(f"{fname}: {size:,d} B exceeds budget {limit:,d} B")
+    if violations:
+        raise ValueError("Web bundle payload budget exceeded: " + "; ".join(violations))
+    return sizes
 
 DATASET_METADATA: dict[str, dict[str, Any]] = {
     "increasing": {
@@ -628,7 +711,7 @@ def export_web_data_bundle(
     data_dir: Path | str | None = None,
     modern_etfs_csv: Path | str | None = None,
 ) -> dict[str, Path]:
-    """Run honest backend sweeps and write chunked ``schema_version: 2`` JSON artifacts."""
+    """Run honest backend sweeps and write chunked ``schema_version: 3`` JSON artifacts."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ds_order = (
@@ -734,15 +817,18 @@ def export_web_data_bundle(
                 benchmark_name="equal_weight",
             )
 
-            # Encode cumulative net returns as integer basis points (10000 == +100.00%)
-            # for 0.01% fidelity at ~35% smaller static JSON payload size.
-            traces_bps: dict[str, list[int]] = {}
+            # Encode cumulative net returns as lossless integer first-difference basis points
+            # (10000 == +100.00%) for exact 0.01% fidelity at ~20-34% smaller JSON payload size.
+            traces_delta_bps: dict[str, list[int]] = {}
             strat_summaries: list[dict[str, Any]] = []
             for res, metrics in zip(ordered_results, metrics_list, strict=True):
                 s_name = metrics.strategy_name
                 if s_name not in STRATEGY_METADATA:
                     continue
-                traces_bps[s_name] = [round(v * 10_000.0) for v in res.cumulative_net_returns]
+                traces_delta_bps[s_name] = encode_delta_bps(
+                    res.cumulative_net_returns,
+                    scale=10_000.0,
+                )
                 strat_summaries.append(_serialize_strategy_metrics(metrics))
 
                 if bps_key == default_bps_key:
@@ -772,7 +858,7 @@ def export_web_data_bundle(
                 "mc_mean_return": round(mc_mean, 6),
                 "effective_trials": _round_opt(n_eff, 3),
                 "strategies": strat_summaries,
-                "traces_bps": traces_bps,
+                "traces_delta_bps": traces_delta_bps,
                 "epsilon_sweep": eps_sweep,
             }
 
@@ -780,7 +866,7 @@ def export_web_data_bundle(
         weights_filename = f"weights_{ds_key}.json"
 
         ds_payload: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": BUNDLE_SCHEMA_VERSION,
             "id": ds_key,
             "short_label": ds_meta["short_label"],
             "title": ds_meta["title"],
@@ -794,12 +880,16 @@ def export_web_data_bundle(
             "bps_presets": [f"{b:g}" for b in clean_bps],
             "default_bps": default_bps_key,
             "trace_scale": 10000,
+            "trace_encoding": "delta_bps",
             "regime_presets": ds_meta["regime_presets"],
             "dates": list(dataset.dates),
             "by_bps": by_bps,
         }
+        if dataset.risk_free_returns is not None:
+            ds_payload["rf_ann_bps_delta"] = encode_rf_ann_bps_delta(dataset.risk_free_returns)
+
         weights_payload: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": BUNDLE_SCHEMA_VERSION,
             "id": ds_key,
             "cost_bps": default_bps,
             "sample_step": weight_sample_step,
@@ -842,7 +932,7 @@ def export_web_data_bundle(
     ]
 
     manifest_payload: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": BUNDLE_SCHEMA_VERSION,
         "repo_url": "https://github.com/jsontm/ml_portfolio_risk_manager",
         "default_dataset": "big" if "big" in ds_order else ds_order[0],
         "default_bps": default_bps_key,
@@ -1039,21 +1129,22 @@ def _parse_bps_presets(raw: str) -> tuple[float, ...]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="export-web-data",
-        description="Export chunked v2 JSON bundles (or legacy single-file JSON) for web/.",
+        description="Export chunked v3 JSON bundles (or legacy single-file JSON) for web/.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_WEB_DATA_DIR,
         help=(
-            f"Destination directory for schema_version 2 chunks (default: {DEFAULT_WEB_DATA_DIR})."
+            f"Destination directory for schema_version {BUNDLE_SCHEMA_VERSION} chunks "
+            f"(default: {DEFAULT_WEB_DATA_DIR})."
         ),
     )
     parser.add_argument(
         "--cost-sweep",
         type=str,
         default="0,10,25,50",
-        help="Comma-separated cost bps presets for chunked v2 export (default: 0,10,25,50).",
+        help="Comma-separated cost bps presets for chunked v3 export (default: 0,10,25,50).",
     )
     parser.add_argument(
         "--mc-trials",
@@ -1110,11 +1201,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         modern_etfs_csv=args.modern_etfs_csv,
     )
+    sizes = verify_bundle_budgets(written_map)
     print(
-        f"Exported chunked v2 web explorer bundle ({len(written_map)} files) -> {args.output_dir}"
+        f"Exported chunked v{BUNDLE_SCHEMA_VERSION} web explorer bundle "
+        f"({len(written_map)} files) -> {args.output_dir}"
     )
-    for fname, fpath in sorted(written_map.items()):
-        print(f"  {fname:<24} {fpath.stat().st_size / 1024.0:6.1f} KB")
+    for fname, size_bytes in sorted(sizes.items()):
+        print(f"  {fname:<28} {size_bytes / 1024.0:6.1f} KiB ({size_bytes:,d} B)")
     return 0
 
 
