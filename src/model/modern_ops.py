@@ -879,6 +879,11 @@ class AdaHedgeMetaPortfolio:
     strictly invariant to loss scale (never collapses to uniform ``1/K`` on small daily
     equity return spreads) and optionally scores each child expert by its estimated
     net-of-cost log-return via ``cost_bps_hint``.
+
+    When ``share_alpha > 0`` (Fixed-Share Scale-Free AdaHedge; Herbster & Warmuth 1998),
+    mixes posterior weights ``q_{t+1} = (1 - share_alpha) * post_t + (share_alpha / K)``
+    each step so no expert's weight decays to zero, enabling rapid switching across regime
+    shifts while preserving exact scale invariance.
     """
 
     def __init__(
@@ -887,6 +892,7 @@ class AdaHedgeMetaPortfolio:
         *,
         cost_bps_hint: float = 0.0,
         cash_daily_return: float = 0.0,
+        share_alpha: float = 0.0,
         name: str = "adahedge_meta",
     ) -> None:
         expert_tuple = tuple(experts)
@@ -898,10 +904,13 @@ class AdaHedgeMetaPortfolio:
             raise ValueError(f"cost_bps_hint must be finite and >= 0, got {cost_bps_hint!r}.")
         if not math.isfinite(cash_daily_return):
             raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
+        if not math.isfinite(share_alpha) or not (0.0 <= share_alpha < 1.0):
+            raise ValueError(f"share_alpha must be finite and in [0, 1), got {share_alpha!r}.")
 
         self.experts: tuple[PortfolioStrategy, ...] = expert_tuple
         self.cost_bps_hint: float = float(cost_bps_hint)
         self.cash_daily_return: float = float(cash_daily_return)
+        self.share_alpha: float = float(share_alpha)
         self._name = name
 
         self._n_assets: int = 0
@@ -923,11 +932,17 @@ class AdaHedgeMetaPortfolio:
 
     def _compute_expert_weights(self) -> tuple[list[float], float | None]:
         k = len(self.experts)
+        if self.share_alpha > 0.0:
+            eta_t = None if self._delta <= 1e-15 else math.log(float(k)) / self._delta
+            return list(self._expert_weights), eta_t
+
         min_l = min(self._cum_losses)
+        max_l = max(self._cum_losses)
         if self._delta <= 1e-15:
-            # Exact eta = +inf limit (FTL over leaders).
+            # Exact eta = +inf limit (FTL over leaders), scale-invariant tie tolerance.
+            tie_tol = 1e-12 * (max_l - min_l)
             leaders = [
-                idx for idx, loss in enumerate(self._cum_losses) if abs(loss - min_l) <= 1e-12
+                idx for idx, loss in enumerate(self._cum_losses) if loss - min_l <= tie_tol
             ]
             share = 1.0 / float(len(leaders))
             return [share if idx in leaders else 0.0 for idx in range(k)], None
@@ -1016,18 +1031,32 @@ class AdaHedgeMetaPortfolio:
             expert.update(rets)
 
         # Exact AdaHedge mixability gap delta_t = h_t - m_t >= 0.
+        k = len(self.experts)
         hedge_loss = sum(map(operator.mul, q_weights, losses))
         min_loss = min(losses)
+        max_loss = max(losses)
         if eta_t is None:
             mix_loss = min_loss
+            tie_tol = 1e-12 * (max_loss - min_loss)
+            leaders = [idx for idx, l_k in enumerate(losses) if l_k - min_loss <= tie_tol]
+            lead_share = 1.0 / float(len(leaders))
+            posterior = [lead_share if idx in leaders else 0.0 for idx in range(k)]
         else:
-            mix_sum = sum(
+            unnorm = [
                 q_k * math.exp(max(-700.0, -eta_t * (l_k - min_loss)))
                 for q_k, l_k in zip(q_weights, losses, strict=True)
-            )
+            ]
+            mix_sum = sum(unnorm)
             mix_loss = min_loss - math.log(max(1e-300, mix_sum)) / eta_t
+            posterior = [u / mix_sum for u in unnorm] if mix_sum > 0.0 else [1.0 / float(k)] * k
 
         self._delta += max(0.0, hedge_loss - mix_loss)
         for k_idx, l_k in enumerate(losses):
             self._cum_losses[k_idx] += l_k
-        self._expert_weights, _ = self._compute_expert_weights()
+
+        if self.share_alpha > 0.0:
+            one_minus = 1.0 - self.share_alpha
+            floor_share = self.share_alpha / float(k)
+            self._expert_weights = [one_minus * p + floor_share for p in posterior]
+        else:
+            self._expert_weights, _ = self._compute_expert_weights()

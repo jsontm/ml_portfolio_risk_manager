@@ -312,4 +312,81 @@ def test_adahedge_scale_invariance_cost_awareness_and_causality() -> None:
     assert res_a.weights_history[: t0 + 1] == res_b.weights_history[: t0 + 1]
 
 
+def test_fixed_share_adahedge_scale_invariance_floor_and_regime_recovery() -> None:
+    # 1. Strict scale-invariance preserved under share_alpha > 0.
+    fs_small = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        share_alpha=0.02,
+    )
+    fs_large = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        share_alpha=0.02,
+    )
+    fs_small.reset(2)
+    fs_large.reset(2)
+
+    base_log_rets = [
+        (0.002, -0.001),
+        (-0.0004, 0.0003),
+        (0.0015, -0.0006),
+        (0.0010, 0.0001),
+    ] * 15
+    for lr0, lr1 in base_log_rets:
+        _ = fs_small.select_weights()
+        _ = fs_large.select_weights()
+        fs_small.update([math.expm1(lr0), math.expm1(lr1)])
+        fs_large.update([math.expm1(10.0 * lr0), math.expm1(10.0 * lr1)])
+        # Floor guarantee: every expert retains at least share_alpha / K.
+        assert min(fs_small.expert_weights) >= 0.02 / 2.0 - 1e-12
+
+    assert fs_small.expert_weights[0] == pytest.approx(fs_large.expert_weights[0], abs=1e-9)
+
+    # 2. Faster regime-switch recovery vs static AdaHedge (share_alpha=0.0).
+    static_meta = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        share_alpha=0.0,
+    )
+    fs_meta = AdaHedgeMetaPortfolio(
+        [_ConstAssetStrategy(0, name="e0"), _ConstAssetStrategy(1, name="e1")],
+        share_alpha=0.02,
+    )
+    static_meta.reset(2)
+    fs_meta.reset(2)
+
+    # Regime 1 (120 days): asset 0 strongly outperforms asset 1.
+    for _ in range(120):
+        _ = static_meta.select_weights()
+        _ = fs_meta.select_weights()
+        static_meta.update([0.006, -0.004])
+        fs_meta.update([0.006, -0.004])
+    assert fs_meta.expert_weights[1] >= 0.01 - 1e-12
+
+    # Regime 2 (25 days): sharp reversal where asset 1 strongly outperforms asset 0.
+    for _ in range(25):
+        _ = static_meta.select_weights()
+        _ = fs_meta.select_weights()
+        static_meta.update([-0.005, 0.008])
+        fs_meta.update([-0.005, 0.008])
+    assert fs_meta.expert_weights[1] > 0.80
+    assert fs_meta.expert_weights[1] > static_meta.expert_weights[1] + 0.30
+
+    # 3. Causality check on full synthetic stress dataset.
+    ds = generate_regime_stress_dataset(seed=42, n_assets=6)
+    fs_causal = AdaHedgeMetaPortfolio(
+        [LogBarrierFTRLPortfolio(eta=1.5), SoftBayesPortfolio(eta=0.5)],
+        cost_bps_hint=10.0,
+        share_alpha=0.015,
+    )
+    res_a = run_portfolio_backtest(fs_causal, ds, cost_bps=10.0)
+    t0 = 100
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_b = run_portfolio_backtest(
+        fs_causal, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res_a.weights_history[: t0 + 1] == res_b.weights_history[: t0 + 1]
+
+
+
 
