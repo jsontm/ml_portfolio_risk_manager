@@ -1,7 +1,9 @@
-"""Zero-dependency helper to fetch 2015-2026 liquid cross-asset ETF total-return CSVs.
+"""Zero-dependency helper to fetch 2019-2026 liquid cross-asset ETF total-return CSVs.
 
-Downloads daily adjusted closes from Stooq's public CSV endpoint and 3-month U.S. Treasury
-bill yields (``DTB3``) from FRED, intersects exact trading calendars, validates the dataset
+Downloads split- and dividend-adjusted daily closes from Yahoo Finance's public
+``v8/finance/chart`` JSON API (default, with ``query1``/``query2`` failover) or Stooq's
+public CSV endpoint (``--source stooq``), pairs them with 3-month U.S. Treasury bill
+yields (``DTB3``) from FRED, intersects exact trading calendars, validates the dataset
 with :meth:`AlignedStockDataset.from_adjusted_csv`, and writes a compact multi-column CSV
 atomically to ``src/data/CSV/modern_regimes_etfs.csv``.
 
@@ -14,14 +16,19 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
+import math
 import os
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Literal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -41,8 +48,13 @@ DEFAULT_ETFS: tuple[str, ...] = (
     "VNQ",
 )
 DEFAULT_OUTPUT_CSV: Path = REPO_ROOT / "src" / "data" / "CSV" / "modern_regimes_etfs.csv"
+YAHOO_CHART_HOSTS: tuple[str, ...] = (
+    "query1.finance.yahoo.com",
+    "query2.finance.yahoo.com",
+)
 STOOQ_CSV_TEMPLATE = "https://stooq.com/q/d/l/?s={symbol}.us&i=d"
 FRED_DTB3_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
+DEFAULT_USER_AGENT = "Mozilla/5.0"
 
 
 def _download_text(
@@ -51,13 +63,15 @@ def _download_text(
     timeout: float = 30.0,
     max_retries: int = 3,
     backoff_seconds: float = 1.5,
+    user_agent: str = DEFAULT_USER_AGENT,
+    accept: str = "*/*",
 ) -> str:
     """Fetch UTF-8 text from *url* with bounded exponential-backoff retries."""
     last_exc: Exception | None = None
     for attempt in range(max_retries):
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "ml-portfolio-risk-manager/2.0"},
+            headers={"User-Agent": user_agent, "Accept": accept},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -71,12 +85,146 @@ def _download_text(
     ) from last_exc
 
 
+def _build_yahoo_chart_url(
+    ticker: str,
+    *,
+    start_date: str,
+    end_date: str | None = None,
+    host: str = YAHOO_CHART_HOSTS[0],
+) -> str:
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    # Pad start by 5 days so weekends/holidays never clip the earliest requested date.
+    period1 = int((start_dt - timedelta(days=5)).timestamp())
+    if end_date is not None:
+        end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        period2 = int((end_dt + timedelta(days=2)).timestamp())
+    else:
+        period2 = int(time.time()) + 86_400
+
+    quoted_symbol = urllib.parse.quote(ticker, safe="")
+    query = urllib.parse.urlencode(
+        {
+            "period1": str(period1),
+            "period2": str(period2),
+            "interval": "1d",
+            "events": "div|split",
+            "includeAdjustedClose": "true",
+        }
+    )
+    return f"https://{host}/v8/finance/chart/{quoted_symbol}?{query}"
+
+
+def _parse_yahoo_chart_json(raw_json: str, ticker: str) -> dict[str, float]:
+    """Parse split-/dividend-adjusted daily closes from Yahoo Finance v8 chart JSON."""
+    try:
+        payload: dict[str, Any] = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        preview = raw_json.strip()[:120].replace("\n", " ")
+        raise RuntimeError(f"Non-JSON Yahoo Finance payload for {ticker}: {preview!r}") from exc
+
+    chart = payload.get("chart")
+    if chart is None or not isinstance(chart, dict):
+        raise RuntimeError(f"Malformed Yahoo Finance payload for {ticker}: missing 'chart'.")
+    if chart.get("error"):
+        raise RuntimeError(f"Yahoo Finance error for {ticker}: {chart['error']!r}")
+
+    results = chart.get("result")
+    if not results or not isinstance(results, list) or not isinstance(results[0], dict):
+        raise RuntimeError(f"Empty Yahoo Finance result set for {ticker}.")
+
+    first = results[0]
+    timestamps = first.get("timestamp")
+    indicators = first.get("indicators")
+    if (
+        timestamps is None
+        or indicators is None
+        or not isinstance(timestamps, list)
+        or not isinstance(indicators, dict)
+    ):
+        raise RuntimeError(f"Missing timestamps or indicators in Yahoo payload for {ticker}.")
+
+    adj_blocks = indicators.get("adjclose")
+    quote_blocks = indicators.get("quote")
+    price_series: list[Any] | None = None
+    if (
+        isinstance(adj_blocks, list)
+        and adj_blocks
+        and isinstance(adj_blocks[0], dict)
+        and isinstance(adj_blocks[0].get("adjclose"), list)
+    ):
+        price_series = adj_blocks[0]["adjclose"]
+    elif (
+        isinstance(quote_blocks, list)
+        and quote_blocks
+        and isinstance(quote_blocks[0], dict)
+        and isinstance(quote_blocks[0].get("close"), list)
+    ):
+        price_series = quote_blocks[0]["close"]
+
+    if price_series is None:
+        raise RuntimeError(f"Missing adjclose/close array in Yahoo payload for {ticker}.")
+
+    meta = first.get("meta", {})
+    raw_offset = meta.get("gmtoffset", 0) if isinstance(meta, dict) else 0
+    gmt_offset = int(raw_offset) if isinstance(raw_offset, (int, float)) else 0
+
+    prices: dict[str, float] = {}
+    for ts, raw_val in zip(timestamps, price_series, strict=False):
+        if ts is None or raw_val is None:
+            continue
+        price = float(raw_val)
+        if not math.isfinite(price) or price <= 0.0:
+            continue
+        date_str = datetime.fromtimestamp(int(ts) + gmt_offset, tz=timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+        prices[date_str] = price
+
+    if len(prices) < 2:
+        raise RuntimeError(
+            f"Insufficient Yahoo Finance data downloaded for {ticker} ({len(prices)} rows)."
+        )
+    return prices
+
+
+def _fetch_yahoo_series(
+    ticker: str,
+    *,
+    start_date: str,
+    end_date: str | None = None,
+) -> dict[str, float]:
+    """Fetch adjusted closes for *ticker* trying query1 then query2 Yahoo mirrors."""
+    last_exc: Exception | None = None
+    for host in YAHOO_CHART_HOSTS:
+        url = _build_yahoo_chart_url(
+            ticker,
+            start_date=start_date,
+            end_date=end_date,
+            host=host,
+        )
+        try:
+            text = _download_text(url, accept="application/json")
+            return _parse_yahoo_chart_json(text, ticker)
+        except RuntimeError as exc:
+            last_exc = exc
+    raise RuntimeError(f"All Yahoo Finance mirrors failed for {ticker}: {last_exc}") from last_exc
+
+
 def _parse_stooq_close(csv_text: str, ticker: str) -> dict[str, float]:
     stripped = csv_text.strip()
     lower = stripped.lower()
-    if not stripped or "exceeded" in lower or "no data" in lower or lower.startswith("<html"):
+    if (
+        not stripped
+        or "exceeded" in lower
+        or "no data" in lower
+        or lower.startswith("<html")
+        or lower.startswith("<!doctype")
+    ):
         preview = stripped[:120].replace("\n", " ")
-        raise RuntimeError(f"Invalid or rate-limited Stooq payload for {ticker}: {preview!r}")
+        raise RuntimeError(
+            f"Invalid or rate-limited Stooq payload for {ticker}: {preview!r} "
+            "(try default --source yahoo)."
+        )
 
     reader = csv.DictReader(io.StringIO(stripped))
     if (
@@ -124,7 +272,6 @@ def _align_risk_free_series(
     if not common_dates:
         return {}
     sorted_rf_dates = sorted(raw_rf.keys())
-    # Seed initial yield from the latest observation on or before common_dates[0], else earliest.
     first_date = common_dates[0]
     seed_rate = raw_rf[sorted_rf_dates[0]]
     for rf_d in sorted_rf_dates:
@@ -149,16 +296,27 @@ def fetch_and_write_modern_etfs(
     end_date: str | None = None,
     output_path: Path = DEFAULT_OUTPUT_CSV,
     include_fred_rf: bool = True,
-    request_delay: float = 0.25,
+    source: Literal["yahoo", "stooq"] = "yahoo",
+    request_delay: float = 0.35,
 ) -> Path:
     """Download, align, validate, and atomically write the cross-asset ETF CSV."""
+    if source not in {"yahoo", "stooq"}:
+        raise ValueError(f"source must be 'yahoo' or 'stooq', got {source!r}.")
+
     clean_tickers = [t.strip().upper() for t in tickers]
     series_by_ticker: dict[str, dict[str, float]] = {}
     for idx, ticker in enumerate(clean_tickers):
         if idx > 0 and request_delay > 0.0:
             time.sleep(request_delay)
-        url = STOOQ_CSV_TEMPLATE.format(symbol=ticker.lower())
-        series_by_ticker[ticker] = _parse_stooq_close(_download_text(url), ticker)
+        if source == "yahoo":
+            series_by_ticker[ticker] = _fetch_yahoo_series(
+                ticker,
+                start_date=start_date,
+                end_date=end_date,
+            )
+        else:
+            url = STOOQ_CSV_TEMPLATE.format(symbol=ticker.lower())
+            series_by_ticker[ticker] = _parse_stooq_close(_download_text(url), ticker)
 
     common_dates = sorted(set.intersection(*(set(s.keys()) for s in series_by_ticker.values())))
     common_dates = [d for d in common_dates if d >= start_date]
@@ -204,14 +362,13 @@ def fetch_and_write_modern_etfs(
             tmp_path.unlink(missing_ok=True)
         raise
 
-    # Validate output immediately with the repo's CSV loader.
     dataset = AlignedStockDataset.from_adjusted_csv(
         output_path,
         risk_free_column="RF_PCT_ANN" if include_fred_rf else None,
         risk_free_mode="annual_pct",
     )
     print(
-        f"Wrote validated dataset {output_path}: {dataset.n_assets} ETFs, "
+        f"Wrote validated dataset {output_path} ({source}): {dataset.n_assets} ETFs, "
         f"{dataset.n_periods} return days ({dataset.start_date} -> {dataset.end_date})."
     )
     return output_path
@@ -220,6 +377,12 @@ def fetch_and_write_modern_etfs(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch 2019-2026 liquid cross-asset ETF CSV + FRED 3M T-bill yields."
+    )
+    parser.add_argument(
+        "--source",
+        choices=["yahoo", "stooq"],
+        default="yahoo",
+        help="ETF price provider: 'yahoo' (default, v8 chart adjclose) or 'stooq'.",
     )
     parser.add_argument(
         "--tickers",
@@ -242,8 +405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--request-delay",
         type=float,
-        default=0.25,
-        help="Polite delay in seconds between Stooq ticker requests (default: 0.25).",
+        default=0.35,
+        help="Polite delay in seconds between ticker requests (default: 0.35).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
@@ -253,6 +416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         end_date=args.end_date,
         output_path=args.output,
         include_fred_rf=not args.no_rf,
+        source=args.source,
         request_delay=args.request_delay,
     )
     return 0

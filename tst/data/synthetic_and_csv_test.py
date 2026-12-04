@@ -105,11 +105,11 @@ def test_fetch_modern_etfs_parsers_rf_alignment_and_mocked_write(
 ) -> None:
     from scripts import fetch_modern_etfs as fme
 
-    # Rate-limited or HTML Stooq response must raise cleanly.
+    # Rate-limited or HTML Stooq response (including <!DOCTYPE html> JS gates) must raise cleanly.
     with pytest.raises(RuntimeError, match="Invalid or rate-limited Stooq payload"):
         fme._parse_stooq_close("Exceeded the daily hits limit", "SPY")
     with pytest.raises(RuntimeError, match="Invalid or rate-limited Stooq payload"):
-        fme._parse_stooq_close("<html>blocked</html>", "SPY")
+        fme._parse_stooq_close("<!DOCTYPE html><html><body>JS required</body></html>", "SPY")
 
     # Initial bond holiday backfill + carry-forward across missing dates.
     raw_rf = fme._parse_fred_dtb3(
@@ -149,6 +149,7 @@ def test_fetch_modern_etfs_parsers_rf_alignment_and_mocked_write(
         start_date="2020-01-01",
         output_path=out_csv,
         include_fred_rf=True,
+        source="stooq",
         request_delay=0.0,
     )
     assert written == out_csv
@@ -161,4 +162,92 @@ def test_fetch_modern_etfs_parsers_rf_alignment_and_mocked_write(
     assert ds.dates == ("2020-01-03", "2020-01-06")
     assert ds.risk_free_returns is not None
     assert ds.risk_free_returns[0] == pytest.approx((1.0149) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+
+
+def test_fetch_modern_etfs_yahoo_v8_parser_failover_and_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from scripts import fetch_modern_etfs as fme
+
+    # NYSE open timestamps (14:30 UTC) for 2020-01-02, 2020-01-03, 2020-01-06
+    ts_list = [1577975400, 1578061800, 1578321000]
+
+    def _yahoo_json(adj_vals: list[float | None]) -> str:
+        return json.dumps(
+            {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"gmtoffset": -18000},
+                            "timestamp": ts_list,
+                            "indicators": {
+                                "quote": [{"close": [999.0, 999.0, 999.0]}],
+                                "adjclose": [{"adjclose": adj_vals}],
+                            },
+                        }
+                    ],
+                    "error": None,
+                }
+            }
+        )
+
+    # Verify adjclose is preferred over quote.close and None values are skipped cleanly.
+    parsed = fme._parse_yahoo_chart_json(_yahoo_json([300.5, None, 304.25]), "SPY")
+    assert parsed == {"2020-01-02": 300.5, "2020-01-06": 304.25}
+
+    # Verify error payload rejection.
+    with pytest.raises(RuntimeError, match="Yahoo Finance error"):
+        fme._parse_yahoo_chart_json(
+            json.dumps({"chart": {"result": None, "error": {"code": "Not Found"}}}),
+            "BAD",
+        )
+
+    # Verify query1 -> query2 mirror failover & full default source='yahoo' CSV write.
+    seen_hosts: list[str] = []
+
+    def _fake_download(url: str, **_: object) -> str:
+        if "fred.stlouisfed.org" in url:
+            return (
+                "observation_date,DTB3\n"
+                "2019-12-31,1.52\n"
+                "2020-01-02,1.50\n"
+                "2020-01-03,1.49\n"
+                "2020-01-06,1.51\n"
+            )
+        if "query1.finance.yahoo.com" in url and "/SPY?" in url:
+            seen_hosts.append("query1_fail")
+            raise RuntimeError("transient 429 on query1")
+        if "query2.finance.yahoo.com" in url and "/SPY?" in url:
+            seen_hosts.append("query2_ok")
+            return _yahoo_json([300.0, 303.0, 306.0])
+        if "/TLT?" in url:
+            seen_hosts.append("tlt_ok")
+            return _yahoo_json([130.0, 131.3, 130.65])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(fme, "_download_text", _fake_download)
+    out_csv = tmp_path / "yahoo_etfs.csv"
+    written = fme.fetch_and_write_modern_etfs(
+        tickers=("SPY", "TLT"),
+        start_date="2020-01-01",
+        output_path=out_csv,
+        include_fred_rf=True,
+        source="yahoo",
+        request_delay=0.0,
+    )
+    assert written == out_csv
+    assert seen_hosts == ["query1_fail", "query2_ok", "tlt_ok"]
+
+    ds = AlignedStockDataset.from_adjusted_csv(
+        out_csv,
+        risk_free_column="RF_PCT_ANN",
+        risk_free_mode="annual_pct",
+    )
+    assert ds.tickers == ("SPY", "TLT")
+    assert ds.dates == ("2020-01-03", "2020-01-06")
+    assert ds.returns["SPY"][0] == pytest.approx(0.01, rel=1e-12)
+
 

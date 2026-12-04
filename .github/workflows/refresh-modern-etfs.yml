@@ -29,7 +29,7 @@ jobs:
         run: python3 -m pip install --upgrade pip matplotlib
 
       - name: Fetch modern cross-asset ETFs & FRED DTB3 yields
-        run: python3 scripts/fetch_modern_etfs.py --start-date "${{ inputs.start_date || '2019-01-01' }}"
+        run: python3 scripts/fetch_modern_etfs.py --source yahoo --start-date "${{ inputs.start_date || '2019-01-01' }}"
 
       - name: Run 20-strategy benchmarks (10 bps, 500 MC trials)
         run: python3 -m src.cli --dataset all --cost-bps 10 --mc-trials 500

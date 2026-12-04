@@ -31,7 +31,7 @@ jobs:
 
       - name: Fetch live 2019-present cross-asset ETFs & FRED DTB3 yields (best-effort)
         continue-on-error: true
-        run: python3 scripts/fetch_modern_etfs.py --start-date 2019-01-01
+        run: python3 scripts/fetch_modern_etfs.py --source yahoo --start-date 2019-01-01
 
       - name: Export interactive backtest JSON bundle
         run: python3 -m src.reporting.export_web_data
