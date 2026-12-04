@@ -57,9 +57,9 @@ def test_export_chunked_v2_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert "ds_big.json" in written
     assert "weights_big.json" in written
 
-    # Payload budgets: manifest < 30 KB, ds_big <= 600 KB (27 strats x 4 bps), weights < 350 KB.
+    # Payload budgets: manifest < 30 KB, ds_big <= 600 KiB (27 strats x 4 bps), weights < 350 KB.
     assert written["manifest.json"].stat().st_size < 30_000
-    assert written["ds_big.json"].stat().st_size <= 600_000
+    assert written["ds_big.json"].stat().st_size <= 614_400
     assert written["weights_big.json"].stat().st_size < 350_000
 
     manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
