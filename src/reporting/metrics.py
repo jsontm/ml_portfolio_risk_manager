@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from src.data.json_functions import AlignedStockDataset
 from src.model.portfolio_oco import PortfolioStrategy
+from src.reporting.evalues import adjust_e_values_ebh, numeraire_betting_e_process
 
 _MIN_WEALTH = 1e-12
 _EULER_MASCHERONI = 0.5772156649015329
@@ -850,6 +851,9 @@ class PortfolioMetrics:
     probabilistic_sharpe_ratio: float | None = None
     deflated_sharpe_ratio: float | None = None
     effective_trials: float | None = None
+    e_value_vs_ew: float | None = None
+    max_e_value_vs_ew: float | None = None
+    ebh_q_value_vs_ew: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a JSON-compatible dictionary."""
@@ -960,11 +964,21 @@ def compute_portfolio_metrics(
     paired_p: float | None = None
     nw_t: float | None = None
     nw_p: float | None = None
-    if equal_weight_result is not None and n >= 2:
-        ew_return = equal_weight_result.cumulative_net_returns[-1]
-        excess_vs_ew = cum_net - ew_return
-        paired_t, paired_p = paired_t_test(net_rets, equal_weight_result.net_returns)
-        nw_t, nw_p = newey_west_paired_t_test(net_rets, equal_weight_result.net_returns)
+    e_val_vs_ew: float | None = None
+    max_e_val_vs_ew: float | None = None
+    if equal_weight_result is not None:
+        e_res = numeraire_betting_e_process(
+            net_rets,
+            equal_weight_result.net_returns,
+            mode="ratio",
+        )
+        e_val_vs_ew = e_res.e_value
+        max_e_val_vs_ew = e_res.max_e_value
+        if n >= 2:
+            ew_return = equal_weight_result.cumulative_net_returns[-1]
+            excess_vs_ew = cum_net - ew_return
+            paired_t, paired_p = paired_t_test(net_rets, equal_weight_result.net_returns)
+            nw_t, nw_p = newey_west_paired_t_test(net_rets, equal_weight_result.net_returns)
 
     psr_val = probabilistic_sharpe_ratio(
         net_rets,
@@ -1006,6 +1020,8 @@ def compute_portfolio_metrics(
         newey_west_t_stat_vs_ew=nw_t,
         newey_west_p_value_vs_ew=nw_p,
         probabilistic_sharpe_ratio=psr_val,
+        e_value_vs_ew=e_val_vs_ew,
+        max_e_value_vs_ew=max_e_val_vs_ew,
     )
 
 
@@ -1017,7 +1033,7 @@ def apply_multiple_testing_adjustments(
     trading_days: int = 252,
     risk_free_annual: float = 0.0,
 ) -> list[PortfolioMetrics]:
-    """Populate family-level DSR (using ``N_eff``) and BH/BY FDR q-values.
+    """Populate family-level DSR (using ``N_eff``), BH/BY FDR q-values, and e-BH q-values.
 
     Excludes ``benchmark_name`` from the tested hypothesis set (``m = K - 1``) so
     the passive reference strategy never inflates false-discovery adjustments.
@@ -1075,6 +1091,21 @@ def apply_multiple_testing_adjustments(
             bh_map[idx] = q_bh
             by_map[idx] = q_by
 
+    # Collect one-sided Numeraire e-values for non-benchmark hypotheses -> Wang-Ramdas e-BH.
+    ebh_indices: list[int] = []
+    raw_e_vals: list[float] = []
+    for idx in tested_indices:
+        e_val = metrics_list[idx].e_value_vs_ew
+        if e_val is not None:
+            ebh_indices.append(idx)
+            raw_e_vals.append(e_val)
+
+    ebh_map: dict[int, float] = {}
+    if raw_e_vals:
+        ebh_vals = adjust_e_values_ebh(raw_e_vals)
+        for idx, q_ebh in zip(ebh_indices, ebh_vals, strict=True):
+            ebh_map[idx] = q_ebh
+
     updated: list[PortfolioMetrics] = []
     for idx, m in enumerate(metrics_list):
         if m.strategy_name == benchmark_name:
@@ -1102,6 +1133,7 @@ def apply_multiple_testing_adjustments(
                 m,
                 bh_q_value_vs_ew=bh_map.get(idx),
                 by_q_value_vs_ew=by_map.get(idx),
+                ebh_q_value_vs_ew=ebh_map.get(idx),
                 deflated_sharpe_ratio=dsr_val,
                 effective_trials=n_eff,
             )

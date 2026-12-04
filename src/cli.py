@@ -182,9 +182,10 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
         lines.append(header)
         lines.append(
             f"{'Strategy':<28} {'CumRet':>8} {'CAGR':>8} {'Vol':>7} {'Sharpe':>6} "
-            f"{'DSR':>6} {'MaxDD':>7} {'Turn':>6} {'pHAC':>7} {'qBH':>7} {'p(MC)':>7}"
+            f"{'DSR':>6} {'MaxDD':>7} {'Turn':>6} {'pHAC':>7} {'qBH':>7} "
+            f"{'E-Val':>7} {'q(eBH)':>7} {'p(MC)':>7}"
         )
-        lines.append("-" * 112)
+        lines.append("-" * 128)
         for strat in ds_data["strategies"]:
             lines.append(
                 f"{strat['strategy_name']:<28} "
@@ -197,6 +198,8 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
                 f"{strat['mean_daily_turnover'] * 100.0:5.2f}% "
                 f"{_format_num(strat.get('newey_west_p_value_vs_ew'), 3):>7} "
                 f"{_format_num(strat.get('bh_q_value_vs_ew'), 3):>7} "
+                f"{_format_num(strat.get('e_value_vs_ew'), 2):>7} "
+                f"{_format_num(strat.get('ebh_q_value_vs_ew'), 3):>7} "
                 f"{_format_num(strat['mc_random_p_value'], 3):>7}"
             )
         lines.append("")

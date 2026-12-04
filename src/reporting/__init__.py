@@ -1,5 +1,11 @@
 """Reporting, backtesting metrics, and benchmark runners."""
 
+from src.reporting.evalues import (
+    EProcessResult,
+    adjust_e_values_ebh,
+    block_symmetric_e_process,
+    numeraire_betting_e_process,
+)
 from src.reporting.main_report import (
     DATASETS,
     DatasetBenchmarkReport,
@@ -31,11 +37,15 @@ __all__ = [
     "BacktestResult",
     "CostModel",
     "DatasetBenchmarkReport",
+    "EProcessResult",
     "PortfolioMetrics",
+    "adjust_e_values_ebh",
+    "block_symmetric_e_process",
     "build_default_strategies",
     "compute_portfolio_metrics",
     "epsilon_greedy_output_formatted",
     "ftrl_output_formatted",
+    "numeraire_betting_e_process",
     "paired_t_test",
     "regularized_incomplete_beta",
     "run_benchmark_suite",
