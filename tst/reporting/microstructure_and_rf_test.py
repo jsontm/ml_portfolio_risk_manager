@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import pytest
 
@@ -15,6 +15,7 @@ from src.model.overlays import AdaptiveConformalRiskPortfolio, TurnoverRegulariz
 from src.model.portfolio_oco import (
     EqualWeightPortfolio,
     ExponentiatedGradientPortfolio,
+    PortfolioStrategy,
     RiskManagedPortfolio,
 )
 from src.reporting.export_web_data import _reprice_backtest_result
@@ -127,7 +128,7 @@ def test_causal_rf_propagation_has_zero_lookahead() -> None:
     ds_base = _make_synthetic_dataset(rows_base, risk_free_returns=rf_base)
     ds_pert = _make_synthetic_dataset(rows_perturbed, risk_free_returns=rf_perturbed)
 
-    factories = [
+    factories: list[Callable[[], PortfolioStrategy]] = [
         lambda: RiskManagedPortfolio(
             ExponentiatedGradientPortfolio(eta=0.5),
             target_annual_vol=0.10,
