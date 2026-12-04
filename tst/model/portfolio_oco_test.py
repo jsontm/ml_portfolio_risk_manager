@@ -164,6 +164,51 @@ def test_online_feature_extractor_is_strictly_causal() -> None:
     assert ext_a.extract() != ext_b.extract()
 
 
+def test_online_feature_extractor_cross_sectional_features_and_causality() -> None:
+    ext = OnlineFeatureExtractor(
+        short_window=3, long_window=6, include_cross_sectional=True
+    )
+    assert ext.n_features == 9
+    assert ext.feature_names[-2:] == ("rel_mean_long", "inv_vol_rank")
+    ext.reset(3)
+    assert len(ext.extract()[0]) == 9
+
+    # Check exact centered inverse-vol rank ordering (+1 lowest vol, -1 highest vol, 0 on ties).
+    assert OnlineFeatureExtractor._centered_inverse_vol_ranks([0.01, 0.03, 0.08]) == pytest.approx(
+        [1.0, 0.0, -1.0]
+    )
+    assert OnlineFeatureExtractor._centered_inverse_vol_ranks([0.02, 0.02, 0.02]) == pytest.approx(
+        [0.0, 0.0, 0.0]
+    )
+
+    # Causality: identical prefixes produce bit-for-bit identical 9-feature outputs.
+    ext_b = OnlineFeatureExtractor(
+        short_window=3, long_window=6, include_cross_sectional=True
+    )
+    ext_b.reset(3)
+    for row in ([0.01, 0.05, -0.02], [0.01, -0.04, 0.02], [0.01, 0.06, -0.01], [0.01, -0.05, 0.03]):
+        ext.update(row)
+        ext_b.update(row)
+        assert ext.extract() == ext_b.extract()
+        for vec in ext.extract():
+            assert len(vec) == 9
+            assert all(math.isfinite(x) for x in vec)
+
+    # FTRLPredictorPortfolio integrates 9-feature extractor cleanly end-to-end.
+    strat = FTRLPredictorPortfolio(
+        reg_func="FTRL_PROXIMAL",
+        loss="huber",
+        include_cross_sectional=True,
+    )
+    strat.reset(3)
+    assert strat.models[0].features == 9
+    for row in ([0.01, -0.01, 0.02], [-0.02, 0.03, 0.0], [0.005, 0.01, -0.01]):
+        w = strat.select_weights()
+        assert sum(w) == pytest.approx(1.0, abs=1e-12)
+        strat.update(row)
+
+
+
 def test_ftrl_predictor_and_epsilon_greedy_portfolio_adapters() -> None:
     for reg in ("FTRL_PROXIMAL", "RDA", "XIAO_RDA", "FOBOS"):
         strat = FTRLPredictorPortfolio(reg_func=reg, loss="logistic", allocation="softmax")

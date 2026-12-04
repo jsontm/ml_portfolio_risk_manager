@@ -57,17 +57,17 @@ def test_export_chunked_v2_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert "ds_big.json" in written
     assert "weights_big.json" in written
 
-    # Payload size budgets: manifest < 30 KB, ds < 600 KB, weights < 300 KB.
+    # Payload size budgets: manifest < 30 KB, ds < 750 KB (25 strategies x 4 bps), weights < 350 KB.
     assert written["manifest.json"].stat().st_size < 30_000
-    assert written["ds_big.json"].stat().st_size < 600_000
-    assert written["weights_big.json"].stat().st_size < 300_000
+    assert written["ds_big.json"].stat().st_size < 750_000
+    assert written["weights_big.json"].stat().st_size < 350_000
 
     manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
     assert manifest["schema_version"] == 2
     assert manifest["bps_presets"] == ["0", "10", "25", "50"]
     assert manifest["default_bps"] == "10"
-    assert len(manifest["strategies"]) == 20
-    assert len(manifest["presets"]["featured"]) == 7
+    assert len(manifest["strategies"]) == 25
+    assert len(manifest["presets"]["featured"]) == 8
 
     ds_big = json.loads(written["ds_big.json"].read_text(encoding="utf-8"))
     assert ds_big["schema_version"] == 2
@@ -80,7 +80,7 @@ def test_export_chunked_v2_bundle_payload_budgets_and_invariants(tmp_path: Path)
 
     for bps_key in ("0", "10", "25", "50"):
         snap = ds_big["by_bps"][bps_key]
-        assert len(snap["strategies"]) == 20
+        assert len(snap["strategies"]) == 25
         for strat in snap["strategies"]:
             assert len(snap["traces_bps"][strat["id"]]) == ds_big["n_periods"]
             assert strat["deflated_sharpe_ratio"] is not None
@@ -200,6 +200,6 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     assert ds_modern["has_risk_free"] is True
     assert ds_modern["n_periods"] == synth.n_periods
     assert set(ds_modern["by_bps"].keys()) == {"0", "10"}
-    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 20
+    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 25
 
 

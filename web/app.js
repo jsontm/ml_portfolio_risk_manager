@@ -4,7 +4,7 @@
   const MANIFEST_URL = "./data/manifest.json";
   const DATA_DIR = "./data";
 
-  // Accessible, theme-aware strategy palettes across all 20 strategies
+  // Accessible, theme-aware strategy palettes across all 25 strategies
   const PALETTE_DARK = {
     equal_weight: "#e2e8f0",
     ftl_best_asset: "#f59e0b",
@@ -13,17 +13,22 @@
     simplex_ftrl_euclidean: "#22d3ee",
     exponentiated_gradient: "#60a5fa",
     log_barrier_ftrl: "#f97316",
+    composite_lb_ftrl: "#fb7185",
     soft_bayes: "#93c5fd",
     damped_ons: "#fb923c",
+    lb_ons: "#fdba74",
+    vb_ftrl: "#818cf8",
     adahedge_meta: "#e879f9",
+    fixed_share_adahedge: "#c084fc",
     ftrl_opg: "#f472b6",
     turnover_reg_ftrl_opg: "#f43f5e",
-    ftrl_rda: "#fb7185",
+    ftrl_rda: "#fda4af",
     ftrl_xiao_rda: "#a3e635",
     ftrl_fobos: "#facc15",
     risk_managed_eg: "#10b981",
     risk_managed_ftrl_entropic: "#059669",
     aci_risk_eg: "#2dd4bf",
+    aci_cvar_eg: "#14b8a6",
     "epsilon_greedy_0.1": "#f87171",
     tsallis_inf_bandit: "#ef4444",
   };
@@ -36,9 +41,13 @@
     simplex_ftrl_euclidean: "#0891b2",
     exponentiated_gradient: "#2563eb",
     log_barrier_ftrl: "#ea580c",
+    composite_lb_ftrl: "#be123c",
     soft_bayes: "#3b82f6",
     damped_ons: "#c2410c",
+    lb_ons: "#9a3412",
+    vb_ftrl: "#4f46e5",
     adahedge_meta: "#a21caf",
+    fixed_share_adahedge: "#7e22ce",
     ftrl_opg: "#be185d",
     turnover_reg_ftrl_opg: "#e11d48",
     ftrl_rda: "#9f1239",
@@ -47,6 +56,7 @@
     risk_managed_eg: "#047857",
     risk_managed_ftrl_entropic: "#065f46",
     aci_risk_eg: "#0f766e",
+    aci_cvar_eg: "#0d9488",
     "epsilon_greedy_0.1": "#dc2626",
     tsallis_inf_bandit: "#991b1b",
   };

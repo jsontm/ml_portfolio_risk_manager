@@ -11,10 +11,13 @@ from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
 from src.data.json_functions import AlignedStockDataset
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
+    CompositeCostLBFTRLPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
+    LogBarrierONSPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
+    VolumetricBarrierFTRLPortfolio,
 )
 from src.model.overlays import (
     AdaptiveConformalRiskPortfolio,
@@ -175,7 +178,7 @@ def build_default_strategies(
     """Build the canonical portfolio strategy suite with output CSV filename keys.
 
     ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
-    the 7 v2 post-2019 OPS, bandit, overlay, and scale-free meta-allocator strategies.
+    the 12 modern v2/v3 OPS, bandit, overlay, and meta-allocator strategies (25 total).
     """
     if suite not in {"all", "legacy"}:
         raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
@@ -299,7 +302,7 @@ def build_default_strategies(
 
     # Scale turnover regularization penalty gently with transaction cost regime.
     kl_penalty = max(0.05, 0.008 * max(10.0, cost_bps))
-    v2_additions: list[tuple[str, PortfolioStrategy]] = [
+    modern_additions: list[tuple[str, PortfolioStrategy]] = [
         (
             "log_barrier_ftrl",
             LogBarrierFTRLPortfolio(
@@ -309,12 +312,48 @@ def build_default_strategies(
             ),
         ),
         (
+            "composite_lb_ftrl",
+            CompositeCostLBFTRLPortfolio(
+                eta=1.5,
+                cost_bps_hint=cost_bps,
+                optimism="multiplicative",
+                name="composite_lb_ftrl",
+            ),
+        ),
+        (
             "soft_bayes",
             SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="soft_bayes"),
         ),
         (
             "damped_ons",
-            DampedOnlineNewtonPortfolio(beta=1.0, damping=1.0, name="damped_ons"),
+            DampedOnlineNewtonPortfolio(
+                beta=0.25,
+                damping=4.0,
+                scale_damping_by_dim=True,
+                refresh_interval=250,
+                name="damped_ons",
+            ),
+        ),
+        (
+            "lb_ons",
+            LogBarrierONSPortfolio(
+                beta=0.5,
+                damping_per_asset=2.0,
+                barrier_weight=0.15,
+                name="lb_ons",
+            ),
+        ),
+        (
+            "vb_ftrl",
+            VolumetricBarrierFTRLPortfolio(
+                beta=0.5,
+                damping_per_asset=0.5,
+                log_barrier_weight=0.05,
+                vol_barrier_weight=0.30,
+                barrier_mu=1.0,
+                scale_barrier_by_dim=True,
+                name="vb_ftrl",
+            ),
         ),
         (
             "turnover_reg_ftrl_opg",
@@ -342,6 +381,7 @@ def build_default_strategies(
                 ExponentiatedGradientPortfolio(eta=0.5, name="eg_aci_inner"),
                 target_alpha=0.05,
                 var_budget=0.018,
+                risk_measure="var",
                 max_weight=0.35,
                 cal_window=120,
                 min_cal_observations=20,
@@ -351,11 +391,28 @@ def build_default_strategies(
             ),
         ),
         (
+            "aci_cvar_eg",
+            AdaptiveConformalRiskPortfolio(
+                ExponentiatedGradientPortfolio(eta=0.5, name="eg_aci_cvar_inner"),
+                target_alpha=0.05,
+                var_budget=0.024,
+                risk_measure="cvar",
+                reentry_smoothing=0.35,
+                max_weight=0.35,
+                cal_window=120,
+                min_cal_observations=20,
+                min_exposure=0.15,
+                exposure_deadband=0.05,
+                name="aci_cvar_eg",
+            ),
+        ),
+        (
             "tsallis_inf_bandit",
             TsallisINFPortfolio(
                 eta=1.0,
                 return_clip=0.15,
                 min_hold_days=1,
+                coupling="maximal",
                 seed=seed,
                 name="tsallis_inf_bandit",
             ),
@@ -390,11 +447,43 @@ def build_default_strategies(
                     ),
                 ],
                 cost_bps_hint=cost_bps,
+                share_alpha=0.0,
                 name="adahedge_meta",
             ),
         ),
+        (
+            "fixed_share_adahedge",
+            AdaHedgeMetaPortfolio(
+                [
+                    ExponentiatedGradientPortfolio(eta=0.5, name="fs_meta_eg"),
+                    CompositeCostLBFTRLPortfolio(
+                        eta=1.5,
+                        cost_bps_hint=cost_bps,
+                        optimism="multiplicative",
+                        name="fs_meta_comp_lb",
+                    ),
+                    SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="fs_meta_soft_bayes"),
+                    AdaptiveConformalRiskPortfolio(
+                        ExponentiatedGradientPortfolio(eta=0.5, name="fs_meta_aci_inner"),
+                        target_alpha=0.05,
+                        var_budget=0.024,
+                        risk_measure="cvar",
+                        reentry_smoothing=0.35,
+                        max_weight=0.35,
+                        cal_window=120,
+                        min_cal_observations=20,
+                        min_exposure=0.15,
+                        exposure_deadband=0.05,
+                        name="fs_meta_aci_cvar",
+                    ),
+                ],
+                cost_bps_hint=cost_bps,
+                share_alpha=0.015,
+                name="fixed_share_adahedge",
+            ),
+        ),
     ]
-    return legacy + v2_additions
+    return legacy + modern_additions
 
 
 def _csv_filename_for(dataset_name: str, strategy_key: str) -> str:
