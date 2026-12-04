@@ -258,6 +258,7 @@ class TurnoverRegularizedPortfolio:
         self.turnover_penalty: float = float(turnover_penalty)
         self.mode: Literal["l1_l2", "l1_kl"] = mode
         self.cash_daily_return: float = float(cash_daily_return)
+        self._active_cash_daily_return: float = float(cash_daily_return)
         self._name = name or f"turnover_reg_{inner.name}"
 
         self._n_assets: int = 0
@@ -268,10 +269,22 @@ class TurnoverRegularizedPortfolio:
     def name(self) -> str:
         return self._name
 
+    def set_cash_daily_return(self, cash_daily_return: float) -> None:
+        """Set the realized daily cash yield strictly after ``select_weights()``."""
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(
+                f"cash_daily_return must be finite, got {cash_daily_return!r}."
+            )
+        self._active_cash_daily_return = float(cash_daily_return)
+        inner_hook = getattr(self.inner, "set_cash_daily_return", None)
+        if callable(inner_hook):
+            inner_hook(self._active_cash_daily_return)
+
     def reset(self, n_assets: int) -> None:
         if n_assets < 1:
             raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
         self._n_assets = n_assets
+        self._active_cash_daily_return = self.cash_daily_return
         self.inner.reset(n_assets)
         self._drifted_weights = None
         self._last_weights = [0.0] * n_assets
@@ -318,7 +331,7 @@ class TurnoverRegularizedPortfolio:
         cash_w = max(0.0, 1.0 - sum(weights))
         gross_ret = (
             sum(w * r for w, r in zip(weights, rets, strict=True))
-            + cash_w * self.cash_daily_return
+            + cash_w * self._active_cash_daily_return
         )
         denom = 1.0 + gross_ret
         if denom > _MIN_PRICE_RELATIVE:
@@ -440,6 +453,7 @@ class AdaptiveConformalRiskPortfolio:
         self.min_exposure: float = float(min_exposure)
         self.exposure_deadband: float = float(exposure_deadband)
         self.cash_daily_return: float = float(cash_daily_return)
+        self._active_cash_daily_return: float = float(cash_daily_return)
         self._name = name or f"aci_risk_{inner.name}"
 
         self._n_assets: int = 0
@@ -459,6 +473,17 @@ class AdaptiveConformalRiskPortfolio:
     @property
     def name(self) -> str:
         return self._name
+
+    def set_cash_daily_return(self, cash_daily_return: float) -> None:
+        """Set the realized daily cash yield strictly after ``select_weights()``."""
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(
+                f"cash_daily_return must be finite, got {cash_daily_return!r}."
+            )
+        self._active_cash_daily_return = float(cash_daily_return)
+        inner_hook = getattr(self.inner, "set_cash_daily_return", None)
+        if callable(inner_hook):
+            inner_hook(self._active_cash_daily_return)
 
     @property
     def current_alpha(self) -> float:
@@ -522,6 +547,7 @@ class AdaptiveConformalRiskPortfolio:
         if n_assets < 1:
             raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
         self._n_assets = n_assets
+        self._active_cash_daily_return = self.cash_daily_return
         self.inner.reset(n_assets)
         self._raw_losses = []
         self._ewma_var = None
@@ -592,7 +618,7 @@ class AdaptiveConformalRiskPortfolio:
         risky_cash = max(0.0, 1.0 - sum(risky_w))
         unscaled_ret = (
             sum(w * r for w, r in zip(risky_w, rets, strict=True))
-            + risky_cash * self.cash_daily_return
+            + risky_cash * self._active_cash_daily_return
         )
         risky_loss = -unscaled_ret
 

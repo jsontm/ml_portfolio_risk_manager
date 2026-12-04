@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
@@ -497,6 +498,70 @@ def simulate_random_choice_baseline(
 
 
 @dataclass(frozen=True)
+class CostModel:
+    """Institutional microstructure transaction-cost model.
+
+    Per-rebalance cost fraction on day ``t >= 1`` combines:
+      - Proportional one-way fee: ``turnover_t * linear_bps / 10_000``
+      - Volatility-scaled half-spread:
+        ``sum_i half_spread_vol_mult * sigma_{t,i} * |w_{t,i} - w_{t,i}^{drift}|``
+      - Square-root market impact:
+        ``sum_i impact_vol_mult * sigma_{t,i} * sqrt(rho_i) * |w_{t,i} - w_{t,i}^{drift}|^{3/2}``
+
+    where ``sigma_{t,i}`` is strictly causal EWMA daily asset volatility computed from
+    ``returns[0..t-1]`` only, and ``rho_i = AUM / ADV_i`` is the asset's participation
+    ratio (``adv_ratios_by_ticker[ticker]`` when provided, else ``aum_to_adv``).
+    Day 0 always incurs zero transaction cost, and total daily cost is capped below ``0.99``.
+    """
+
+    linear_bps: float = 0.0
+    half_spread_vol_mult: float = 0.0
+    impact_vol_mult: float = 0.0
+    aum_to_adv: float = 0.01
+    adv_ratios_by_ticker: Mapping[str, float] | None = None
+    vol_span: int = 20
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "linear_bps",
+            "half_spread_vol_mult",
+            "impact_vol_mult",
+            "aum_to_adv",
+        ):
+            val = getattr(self, field_name)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{field_name} must be finite and >= 0, got {val!r}.")
+        if self.vol_span < 2:
+            raise ValueError(f"vol_span must be >= 2, got {self.vol_span!r}.")
+        if self.adv_ratios_by_ticker is not None:
+            for ticker, ratio in self.adv_ratios_by_ticker.items():
+                if not math.isfinite(ratio) or ratio < 0.0:
+                    raise ValueError(
+                        f"adv_ratios_by_ticker[{ticker!r}] must be finite and >= 0, got {ratio!r}."
+                    )
+
+    @property
+    def is_linear_only(self) -> bool:
+        """Return True iff only the proportional linear_bps term is active."""
+        return self.half_spread_vol_mult == 0.0 and self.impact_vol_mult == 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize cost model parameters to a JSON-compatible dictionary."""
+        return {
+            "linear_bps": self.linear_bps,
+            "half_spread_vol_mult": self.half_spread_vol_mult,
+            "impact_vol_mult": self.impact_vol_mult,
+            "aum_to_adv": self.aum_to_adv,
+            "adv_ratios_by_ticker": (
+                dict(self.adv_ratios_by_ticker)
+                if self.adv_ratios_by_ticker is not None
+                else None
+            ),
+            "vol_span": self.vol_span,
+        }
+
+
+@dataclass(frozen=True)
 class BacktestResult:
     """Complete daily record of a strictly causal portfolio backtest."""
 
@@ -513,6 +578,33 @@ class BacktestResult:
     cumulative_net_returns: tuple[float, ...]
     chosen_assets: tuple[int, ...]
     risk_free_returns: tuple[float, ...] | None = None
+    is_linear_cost: bool = True
+    execution_lag: int = 0
+
+
+def _sanitize_weights(
+    raw_weights: Sequence[float],
+    n_assets: int,
+    strategy_name: str,
+) -> list[float]:
+    if len(raw_weights) != n_assets:
+        raise ValueError(
+            f"Strategy {strategy_name!r} returned {len(raw_weights)} weights, "
+            f"expected {n_assets}."
+        )
+    weights = [float(w) for w in raw_weights]
+    if any(not math.isfinite(w) or w < -1e-9 for w in weights):
+        raise ValueError(f"Strategy {strategy_name!r} produced invalid weights: {weights!r}")
+    weights = [max(0.0, w) for w in weights]
+    total_w = sum(weights)
+    if total_w > 1.0 + 1e-6:
+        raise ValueError(
+            f"Strategy {strategy_name!r} weights sum to {total_w:.6f} > 1.0 "
+            "(unlevered required)."
+        )
+    if total_w > 1.0:
+        weights = [w / total_w for w in weights]
+    return weights
 
 
 def run_portfolio_backtest(
@@ -520,27 +612,68 @@ def run_portfolio_backtest(
     dataset: AlignedStockDataset,
     *,
     cost_bps: float = 0.0,
+    cost_model: CostModel | None = None,
+    execution_lag: int = 0,
     cash_daily_return: float | None = None,
 ) -> BacktestResult:
     """Execute a strictly causal portfolio backtest with drifted one-way turnover accounting.
 
     One-way turnover on rebalance day ``t >= 1`` is:
         ``0.5 * (sum_i |w_{t, i} - w_drifted_{t-1, i}| + |c_t - c_drifted_{t-1}|)``
-    bounded in ``[0, 1]``, with proportional transaction cost ``turnover * cost_bps / 10_000``.
+    bounded in ``[0, 1]``. By default, proportional transaction cost is
+    ``turnover * cost_bps / 10_000``; pass a :class:`CostModel` to include causal
+    volatility-scaled half-spread and square-root market impact.
+
+    When ``execution_lag > 0``, the strategy still selects weights strictly before day ``t``
+    returns, but trade execution is delayed by ``execution_lag`` trading days while holding
+    the deterministic Day-0 prior ``target_w[0]`` during ``t = 0..execution_lag`` (no
+    artificial Day-1 entry cost, preserving ``n_periods`` alignment).
 
     Cash sleeve yield on day ``t`` uses explicit ``cash_daily_return`` if provided,
-    otherwise ``dataset.risk_free_returns[t]`` when present, else ``0.0``.
+    otherwise ``dataset.risk_free_returns[t]`` when present, else ``0.0``. When an explicit
+    or dataset risk-free series is active, cash-aware wrappers implementing
+    ``set_cash_daily_return(rf_t)`` receive day ``t``'s realized cash yield strictly
+    **after** ``select_weights()`` and immediately before ``strategy.update(row)``.
     """
     if not math.isfinite(cost_bps) or cost_bps < 0.0:
         raise ValueError(f"cost_bps must be finite and >= 0, got {cost_bps!r}.")
+    if execution_lag < 0:
+        raise ValueError(f"execution_lag must be >= 0, got {execution_lag!r}.")
     if cash_daily_return is not None and not math.isfinite(cash_daily_return):
         raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
 
+    if cost_model is not None:
+        if cost_bps != 0.0 and abs(cost_model.linear_bps - cost_bps) > 1e-12:
+            raise ValueError(
+                f"Conflicting linear cost rates: cost_bps={cost_bps!r} vs "
+                f"cost_model.linear_bps={cost_model.linear_bps!r}."
+            )
+        active_cost = cost_model
+    else:
+        active_cost = CostModel(linear_bps=cost_bps)
+
     n_assets = dataset.n_assets
-    cost_rate = cost_bps / 10_000.0
+    cost_rate = active_cost.linear_bps / 10_000.0
+    is_linear_cost = active_cost.is_linear_only
     strategy.reset(n_assets)
 
     rf_series = dataset.risk_free_returns
+    has_explicit_rf = cash_daily_return is not None or rf_series is not None
+
+    # Precompute per-asset sqrt(AUM / ADV_i) ratios and causal EWMA volatility state.
+    adv_lookup = (
+        {k.strip().upper(): float(v) for k, v in active_cost.adv_ratios_by_ticker.items()}
+        if active_cost.adv_ratios_by_ticker is not None
+        else {}
+    )
+    sqrt_adv_ratios = [
+        math.sqrt(adv_lookup.get(ticker.upper(), active_cost.aum_to_adv))
+        for ticker in dataset.tickers
+    ]
+    ewma_alpha = 2.0 / float(active_cost.vol_span + 1)
+    ewma_asset_var: list[float] | None = None
+
+    pending_targets: deque[list[float]] = deque()
     weights_history: list[tuple[float, ...]] = []
     cash_weights: list[float] = []
     gross_returns: list[float] = []
@@ -563,37 +696,47 @@ def run_portfolio_backtest(
             else (rf_series[step_idx] if rf_series is not None else 0.0)
         )
 
-        # 1. Decision strictly before observing day t returns.
-        raw_weights = strategy.select_weights()
-        if len(raw_weights) != n_assets:
-            raise ValueError(
-                f"Strategy {strategy.name!r} returned {len(raw_weights)} weights, "
-                f"expected {n_assets}."
+        # 1. Decision strictly before observing day t returns (and rf_t).
+        target_weights = _sanitize_weights(strategy.select_weights(), n_assets, strategy.name)
+        if execution_lag == 0:
+            weights = target_weights
+        else:
+            pending_targets.append(target_weights)
+            weights = (
+                pending_targets.popleft()
+                if len(pending_targets) > execution_lag
+                else pending_targets[0]
             )
-        weights = [float(w) for w in raw_weights]
-        if any(not math.isfinite(w) or w < -1e-9 for w in weights):
-            raise ValueError(f"Strategy {strategy.name!r} produced invalid weights: {weights!r}")
-        weights = [max(0.0, w) for w in weights]
-        total_w = sum(weights)
-        if total_w > 1.0 + 1e-6:
-            raise ValueError(
-                f"Strategy {strategy.name!r} weights sum to {total_w:.6f} > 1.0 "
-                "(unlevered required)."
-            )
-        if total_w > 1.0:
-            weights = [w / total_w for w in weights]
-            total_w = 1.0
-        cash_w = max(0.0, 1.0 - total_w)
+        cash_w = max(0.0, 1.0 - sum(weights))
 
-        # 2. One-way turnover against drifted pre-rebalance weights.
+        # 2. One-way turnover and microstructure transaction cost against drifted weights.
         if drifted_w is None:
             turnover = 0.0
+            tx_cost = 0.0
         else:
             asset_diff = sum(
                 abs(w - dw) for w, dw in zip(weights, drifted_w, strict=True)
             )
             turnover = 0.5 * (asset_diff + abs(cash_w - drifted_cash))
-        tx_cost = turnover * cost_rate
+            linear_cost = turnover * cost_rate
+            if is_linear_cost or ewma_asset_var is None:
+                tx_cost = linear_cost
+            else:
+                spread_cost = 0.0
+                impact_cost = 0.0
+                for idx, (w_i, dw_i) in enumerate(zip(weights, drifted_w, strict=True)):
+                    delta_w = abs(w_i - dw_i)
+                    if delta_w <= 0.0:
+                        continue
+                    sigma_i = math.sqrt(max(0.0, ewma_asset_var[idx]))
+                    spread_cost += active_cost.half_spread_vol_mult * sigma_i * delta_w
+                    impact_cost += (
+                        active_cost.impact_vol_mult
+                        * sigma_i
+                        * sqrt_adv_ratios[idx]
+                        * (delta_w ** 1.5)
+                    )
+                tx_cost = min(0.99, linear_cost + spread_cost + impact_cost)
 
         # 3. Realized gross and net portfolio return.
         gross_ret = (
@@ -605,7 +748,7 @@ def run_portfolio_backtest(
         gross_wealth = max(_MIN_WEALTH, gross_wealth * (1.0 + gross_ret))
         net_wealth = max(_MIN_WEALTH, net_wealth * (1.0 + net_ret))
 
-        # 4. Update drifted weights entering day t + 1.
+        # 4. Update drifted weights and causal EWMA volatility entering day t + 1.
         denom = 1.0 + gross_ret
         if denom > _MIN_WEALTH:
             drifted_w = [w * (1.0 + r) / denom for w, r in zip(weights, row, strict=True)]
@@ -613,6 +756,16 @@ def run_portfolio_backtest(
         else:
             drifted_w = [0.0] * n_assets
             drifted_cash = 1.0
+
+        if not is_linear_cost:
+            if ewma_asset_var is None:
+                ewma_asset_var = [float(r) * float(r) for r in row]
+            else:
+                one_minus = 1.0 - ewma_alpha
+                ewma_asset_var = [
+                    one_minus * v + ewma_alpha * (float(r) * float(r))
+                    for v, r in zip(ewma_asset_var, row, strict=True)
+                ]
 
         best_idx = max(range(n_assets), key=weights.__getitem__)
         weights_history.append(tuple(weights))
@@ -625,7 +778,11 @@ def run_portfolio_backtest(
         cum_net.append(net_wealth - 1.0)
         chosen_assets.append(best_idx)
 
-        # 5. Online update strictly AFTER day t return realization.
+        # 5. Online update strictly AFTER day t return and risk-free yield realization.
+        if has_explicit_rf:
+            set_cash_fn = getattr(strategy, "set_cash_daily_return", None)
+            if callable(set_cash_fn):
+                set_cash_fn(day_cash_ret)
         strategy.update(row)
 
     return BacktestResult(
@@ -642,6 +799,8 @@ def run_portfolio_backtest(
         cumulative_net_returns=tuple(cum_net),
         chosen_assets=tuple(chosen_assets),
         risk_free_returns=rf_series,
+        is_linear_cost=is_linear_cost,
+        execution_lag=execution_lag,
     )
 
 

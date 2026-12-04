@@ -16,6 +16,7 @@ from src.reporting.main_report import (
     available_datasets,
     run_benchmark_suite,
 )
+from src.reporting.metrics import CostModel
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -51,6 +52,47 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional comma-separated list of cost bps presets (e.g., '0,10,25,50'). "
             "Overrides --cost-bps and runs each cost regime sequentially."
+        ),
+    )
+    parser.add_argument(
+        "--spread-vol-mult",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional causal vol-scaled half-spread multiplier c_spr in "
+            "sum_i c_spr * sigma_{t,i} * |dw_{t,i}| (default: 0.0)."
+        ),
+    )
+    parser.add_argument(
+        "--impact-vol-mult",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional square-root market impact multiplier c_imp in "
+            "sum_i c_imp * sigma_{t,i} * sqrt(AUM/ADV_i) * |dw_{t,i}|^(3/2) (default: 0.0)."
+        ),
+    )
+    parser.add_argument(
+        "--aum-to-adv",
+        type=float,
+        default=0.01,
+        help=(
+            "Default portfolio AUM / ADV participation ratio for square-root impact "
+            "(default: 0.01)."
+        ),
+    )
+    parser.add_argument(
+        "--execution-lag",
+        type=int,
+        default=0,
+        help="Trading-day signal-to-execution delay ablation (default: 0).",
+    )
+    parser.add_argument(
+        "--include-cash-asset",
+        action="store_true",
+        help=(
+            "Opt-in ablation: append dataset risk-free series as explicit TBILL_3M asset d+1 "
+            "(requires a dataset with risk_free_returns, e.g., modern_regimes)."
         ),
     )
     parser.add_argument(
@@ -125,12 +167,17 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
         if ds_data["strategies"]:
             n_eff = ds_data["strategies"][0].get("effective_trials")
         neff_str = f" | N_eff={n_eff:.2f}" if isinstance(n_eff, (int, float)) else ""
-        rf_str = " | RF=FRED 3M" if ds_data.get("has_risk_free") else ""
+        rf_str = " | RF=3M T-Bill" if ds_data.get("has_risk_free") else ""
+        lag_val = ds_data.get("execution_lag", 0)
+        lag_str = f" | lag={lag_val}d" if lag_val else ""
+        cash_str = " | +TBILL_3M" if ds_data.get("include_cash_asset") else ""
+        micro_str = " | microstructure" if ds_data.get("cost_model") else ""
         header = (
             f"=== Dataset: {ds_name} "
             f"({len(ds_data['tickers'])} assets | {ds_data['start_date']} -> {ds_data['end_date']} "
             f"| {ds_data['n_periods']} days | cost={ds_data['cost_bps']:.1f} bps"
-            f"{rf_str}{neff_str} | MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
+            f"{micro_str}{lag_str}{cash_str}{rf_str}{neff_str} "
+            f"| MC median={ds_data['mc_median_return'] * 100.0:+.2f}%) ==="
         )
         lines.append(header)
         lines.append(
@@ -173,6 +220,17 @@ def _parse_cost_sweep(raw: str) -> list[float]:
     return values
 
 
+def _build_cost_model(args: argparse.Namespace, linear_bps: float) -> CostModel | None:
+    if args.spread_vol_mult == 0.0 and args.impact_vol_mult == 0.0:
+        return None
+    return CostModel(
+        linear_bps=linear_bps,
+        half_spread_vol_mult=args.spread_vol_mult,
+        impact_vol_mult=args.impact_vol_mult,
+        aum_to_adv=args.aum_to_adv,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = _build_parser()
@@ -180,6 +238,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.cost_bps < 0.0:
         parser.error("--cost-bps must be >= 0.")
+    if args.spread_vol_mult < 0.0:
+        parser.error("--spread-vol-mult must be >= 0.")
+    if args.impact_vol_mult < 0.0:
+        parser.error("--impact-vol-mult must be >= 0.")
+    if args.aum_to_adv < 0.0:
+        parser.error("--aum-to-adv must be >= 0.")
+    if args.execution_lag < 0:
+        parser.error("--execution-lag must be >= 0.")
     if args.mc_trials < 1:
         parser.error("--mc-trials must be >= 1.")
     if args.max_entries is not None and args.max_entries < 2:
@@ -199,6 +265,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         sweep_payload: dict[str, Any] = {
             "cost_sweep_bps": bps_list,
+            "execution_lag": args.execution_lag,
+            "include_cash_asset": args.include_cash_asset,
             "suite": args.suite,
             "runs": {},
         }
@@ -207,6 +275,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_summary = run_benchmark_suite(
                 dataset_names,
                 cost_bps=bps,
+                cost_model=_build_cost_model(args, bps),
+                execution_lag=args.execution_lag,
+                include_cash_asset=args.include_cash_asset,
                 mc_trials=args.mc_trials,
                 seed=args.seed,
                 suite=args.suite,
@@ -227,6 +298,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = run_benchmark_suite(
         dataset_names,
         cost_bps=args.cost_bps,
+        cost_model=_build_cost_model(args, args.cost_bps),
+        execution_lag=args.execution_lag,
+        include_cash_asset=args.include_cash_asset,
         mc_trials=args.mc_trials,
         seed=args.seed,
         suite=args.suite,

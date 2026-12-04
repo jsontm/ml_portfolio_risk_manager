@@ -996,6 +996,10 @@ class RiskManagedPortfolio:
                 f"recovery_drawdown must be in [0, max_drawdown={max_drawdown}], "
                 f"got {recovery_drawdown!r}."
             )
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(
+                f"cash_daily_return must be finite, got {cash_daily_return!r}."
+            )
         if not math.isfinite(cost_bps_hint) or cost_bps_hint < 0.0:
             raise ValueError(f"cost_bps_hint must be finite and >= 0, got {cost_bps_hint!r}.")
 
@@ -1010,6 +1014,7 @@ class RiskManagedPortfolio:
         self.drawdown_scale: float = float(drawdown_scale)
         self.recovery_drawdown: float | None = recovery_drawdown
         self.cash_daily_return: float = float(cash_daily_return)
+        self._active_cash_daily_return: float = float(cash_daily_return)
         self.vol_on_unscaled: bool = bool(vol_on_unscaled)
         self.cost_bps_hint: float = float(cost_bps_hint)
         self._name = name or f"risk_managed_{inner.name}"
@@ -1047,10 +1052,22 @@ class RiskManagedPortfolio:
         var = sum((r - mean) ** 2 for r in vals) / float(len(vals) - 1)
         return math.sqrt(max(0.0, var)) * math.sqrt(float(self.trading_days))
 
+    def set_cash_daily_return(self, cash_daily_return: float) -> None:
+        """Set the realized daily cash yield strictly after ``select_weights()``."""
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(
+                f"cash_daily_return must be finite, got {cash_daily_return!r}."
+            )
+        self._active_cash_daily_return = float(cash_daily_return)
+        inner_hook = getattr(self.inner, "set_cash_daily_return", None)
+        if callable(inner_hook):
+            inner_hook(self._active_cash_daily_return)
+
     def reset(self, n_assets: int) -> None:
         if n_assets < 1:
             raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
         self._n_assets = n_assets
+        self._active_cash_daily_return = self.cash_daily_return
         self.inner.reset(n_assets)
         self._return_window = deque(maxlen=self.vol_window)
         self._wealth = 1.0
@@ -1101,9 +1118,10 @@ class RiskManagedPortfolio:
         rets = _validate_asset_returns(asset_returns, self._n_assets)
         weights = self._last_weights
         cash_weight = max(0.0, 1.0 - sum(weights))
+        cash_ret = self._active_cash_daily_return
         gross_ret = (
             sum(w * r for w, r in zip(weights, rets, strict=True))
-            + cash_weight * self.cash_daily_return
+            + cash_weight * cash_ret
         )
 
         # Account for estimated drifted one-way turnover cost so drawdown stays
@@ -1123,7 +1141,7 @@ class RiskManagedPortfolio:
             self._drifted_weights = [
                 w * (1.0 + r) / denom for w, r in zip(weights, rets, strict=True)
             ]
-            self._drifted_cash = cash_weight * (1.0 + self.cash_daily_return) / denom
+            self._drifted_cash = cash_weight * (1.0 + cash_ret) / denom
         else:
             self._drifted_weights = [0.0] * self._n_assets
             self._drifted_cash = 1.0
@@ -1133,7 +1151,7 @@ class RiskManagedPortfolio:
             risky_cash = max(0.0, 1.0 - sum(risky_w))
             vol_obs_ret = (
                 sum(w * r for w, r in zip(risky_w, rets, strict=True))
-                + risky_cash * self.cash_daily_return
+                + risky_cash * cash_ret
             )
         else:
             vol_obs_ret = net_ret

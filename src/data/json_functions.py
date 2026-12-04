@@ -264,6 +264,49 @@ class AlignedStockDataset:
         """Return list of per-asset return lists ordered by ``self.tickers``."""
         return [list(self.returns[ticker]) for ticker in self.tickers]
 
+    def with_cash_asset(self, ticker: str = "TBILL_3M") -> AlignedStockDataset:
+        """Return a new dataset with ``risk_free_returns`` appended as explicit asset ``d + 1``.
+
+        Intended strictly for opt-in CLI/research ablations evaluating native T-bill allocation
+        inside the simplex. Raises ``ValueError`` if ``self.risk_free_returns`` is ``None`` or
+        if ``ticker`` collides with an existing asset symbol.
+        """
+        if self.risk_free_returns is None:
+            raise ValueError(
+                "Cannot append cash asset: dataset has no risk_free_returns series."
+            )
+        clean_ticker = ticker.strip().upper()
+        if not clean_ticker:
+            raise ValueError("Cash asset ticker must be non-empty.")
+        if clean_ticker in self.tickers:
+            raise ValueError(
+                f"Cash asset ticker {clean_ticker!r} already exists in dataset tickers."
+            )
+
+        cash_prices: list[float] = [1.0]
+        for rf in self.risk_free_returns:
+            cash_prices.append(cash_prices[-1] * max(1e-12, 1.0 + rf))
+
+        new_tickers = (*self.tickers, clean_ticker)
+        new_prices = {**self.prices, clean_ticker: tuple(cash_prices)}
+        new_returns = {**self.returns, clean_ticker: self.risk_free_returns}
+        new_matrix = tuple(
+            (*row, rf) for row, rf in zip(self.return_matrix, self.risk_free_returns, strict=True)
+        )
+        new_adjusted = {**self.uses_adjusted_close, clean_ticker: True}
+
+        return AlignedStockDataset(
+            tickers=new_tickers,
+            price_dates=self.price_dates,
+            dates=self.dates,
+            prices=new_prices,
+            returns=new_returns,
+            return_matrix=new_matrix,
+            anomalies=self.anomalies,
+            uses_adjusted_close=new_adjusted,
+            risk_free_returns=self.risk_free_returns,
+        )
+
     @classmethod
     def from_tickers(
         cls,
