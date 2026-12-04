@@ -130,15 +130,48 @@ def test_tsallis_half_simplex_kkt_and_bandit_convergence() -> None:
 
     assert b1.arm_probabilities[2] > 0.75
 
-    # 3. min_hold_days reduces bandit switching turnover materially.
+    # 3. min_hold_days reduces independent switching turnover materially, and maximal
+    #    coupling collapses daily turnover by >90% while preserving exact marginals.
     ds = generate_regime_stress_dataset(seed=42, n_assets=5)
-    res_daily = run_portfolio_backtest(
-        TsallisINFPortfolio(min_hold_days=1, seed=42), ds, cost_bps=10.0
+    res_indep = run_portfolio_backtest(
+        TsallisINFPortfolio(min_hold_days=1, coupling="independent", seed=42),
+        ds,
+        cost_bps=10.0,
     )
     res_hold5 = run_portfolio_backtest(
-        TsallisINFPortfolio(min_hold_days=5, seed=42), ds, cost_bps=10.0
+        TsallisINFPortfolio(min_hold_days=5, coupling="independent", seed=42),
+        ds,
+        cost_bps=10.0,
     )
-    assert sum(res_hold5.turnovers) < 0.35 * sum(res_daily.turnovers)
+    res_coupled = run_portfolio_backtest(
+        TsallisINFPortfolio(min_hold_days=1, coupling="maximal", seed=42),
+        ds,
+        cost_bps=10.0,
+    )
+    assert sum(res_hold5.turnovers) < 0.35 * sum(res_indep.turnovers)
+    assert sum(res_coupled.turnovers) < 0.10 * sum(res_indep.turnovers)
+
+    # 4. Exact maximal coupling preserves marginal distribution and achieves TV switching rate.
+    import random
+
+    from src.model.modern_ops import _maximal_coupling_sample
+
+    rng = random.Random(1234)
+    p_prev = [0.40, 0.30, 0.20, 0.10]
+    p_next = [0.25, 0.35, 0.25, 0.15]
+    expected_tv = 0.5 * sum(abs(a - b) for a, b in zip(p_prev, p_next, strict=True))
+    counts = [0, 0, 0, 0]
+    switches = 0
+    n_draws = 20_000
+    for _ in range(n_draws):
+        prev_arm = _maximal_coupling_sample(rng, None, None, p_prev)
+        next_arm = _maximal_coupling_sample(rng, prev_arm, p_prev, p_next)
+        counts[next_arm] += 1
+        if next_arm != prev_arm:
+            switches += 1
+    for j, target_p in enumerate(p_next):
+        assert counts[j] / float(n_draws) == pytest.approx(target_p, abs=0.015)
+    assert switches / float(n_draws) == pytest.approx(expected_tv, abs=0.015)
 
 
 class _ConstAssetStrategy:

@@ -515,12 +515,54 @@ def _solve_tsallis_half_simplex(
     return [p / total for p in probs]
 
 
+def _maximal_coupling_sample(
+    rng: random.Random,
+    prev_arm: int | None,
+    prev_probs: Sequence[float] | None,
+    next_probs: Sequence[float],
+) -> int:
+    """Exact optimal-transport maximal coupling between consecutive arm distributions.
+
+    Preserves the exact marginal distribution ``P(I_t = j) = next_probs[j]`` while
+    minimizing the switching probability to the exact Total Variation distance
+    ``Pr(I_t != I_{t-1}) = 0.5 * sum_j |next_probs[j] - prev_probs[j]|``.
+    """
+
+    def _draw_categorical(probs: Sequence[float]) -> int:
+        u = rng.random()
+        acc = 0.0
+        for idx, p_i in enumerate(probs):
+            acc += p_i
+            if u < acc:
+                return idx
+        return len(probs) - 1
+
+    if prev_arm is None or prev_probs is None:
+        return _draw_categorical(next_probs)
+
+    p_old = prev_probs[prev_arm]
+    p_new = next_probs[prev_arm]
+    keep_prob = 1.0 if p_old <= 0.0 else min(1.0, p_new / p_old)
+    if rng.random() < keep_prob:
+        return prev_arm
+
+    excess = [max(0.0, pn - po) for pn, po in zip(next_probs, prev_probs, strict=True)]
+    tot_excess = sum(excess)
+    if tot_excess <= 1e-15:
+        return prev_arm
+    return _draw_categorical([e / tot_excess for e in excess])
+
+
 class TsallisINFPortfolio:
     """Best-of-Both-Worlds 1/2-Tsallis-INF bandit portfolio (Zimmert & Seldin, JMLR 2021).
 
     True single-asset bandit-feedback strategy directly comparable to
     :class:`EpsilonGreedyPortfolio`:
       - Samples one arm ``I_t ~ p_t`` and invests 100% in asset ``I_t``.
+      - Uses exact **Maximal Coupling** (``coupling="maximal"``, default; Dekel et al. 2014;
+        Rouyer, Seldin & Cesa-Bianchi ICML 2021) so ``P(I_t = j) = p_{t,j}`` holds identically
+        while reducing daily switching probability from ``1 - sum(p_i^2)`` down to the
+        Total Variation distance ``0.5 * ||p_t - p_{t-1}||_1``.
       - Maps realized log-return strictly into bounded ``[0, 1]`` loss via
         ``ell = clip((return_clip - log(1 + r)) / (2 * return_clip), 0, 1)``.
       - Updates cumulative loss estimates via Zimmert & Seldin (2021) Section 4
@@ -534,6 +576,7 @@ class TsallisINFPortfolio:
         eta: float = 1.0,
         return_clip: float = 0.15,
         min_hold_days: int = 1,
+        coupling: Literal["maximal", "independent"] = "maximal",
         seed: int | None = 42,
         name: str = "tsallis_inf_bandit",
     ) -> None:
@@ -543,10 +586,13 @@ class TsallisINFPortfolio:
             raise ValueError(f"return_clip must be finite and > 0, got {return_clip!r}.")
         if min_hold_days < 1:
             raise ValueError(f"min_hold_days must be >= 1, got {min_hold_days!r}.")
+        if coupling not in {"maximal", "independent"}:
+            raise ValueError(f"coupling must be 'maximal' or 'independent', got {coupling!r}.")
 
         self.eta: float = float(eta)
         self.return_clip: float = float(return_clip)
         self.min_hold_days: int = min_hold_days
+        self.coupling: Literal["maximal", "independent"] = coupling
         self.seed: int | None = seed
         self._name = name
 
@@ -554,8 +600,10 @@ class TsallisINFPortfolio:
         self._n_assets: int = 0
         self._cum_losses: list[float] = []
         self._probs: list[float] = []
+        self._prev_probs: list[float] | None = None
         self._step: int = 0
         self._active_arm: int | None = None
+        self._last_chosen_arm: int | None = None
         self._hold_counter: int = 0
         self._block_loss_sum: float = 0.0
 
@@ -575,19 +623,22 @@ class TsallisINFPortfolio:
         self._n_assets = n_assets
         self._cum_losses = [0.0] * n_assets
         self._probs = [1.0 / float(n_assets)] * n_assets
+        self._prev_probs = None
         self._step = 0
         self._active_arm = None
+        self._last_chosen_arm = None
         self._hold_counter = 0
         self._block_loss_sum = 0.0
 
     def _sample_arm(self) -> int:
-        u = self._rng.random()
-        acc = 0.0
-        for idx, prob in enumerate(self._probs):
-            acc += prob
-            if u < acc:
-                return idx
-        return self._n_assets - 1
+        if self.coupling == "maximal":
+            return _maximal_coupling_sample(
+                self._rng,
+                self._last_chosen_arm,
+                self._prev_probs,
+                self._probs,
+            )
+        return _maximal_coupling_sample(self._rng, None, None, self._probs)
 
     def _bounded_loss(self, simple_return: float) -> float:
         log_ret = math.log(max(_MIN_PRICE_RELATIVE, 1.0 + simple_return))
@@ -599,12 +650,14 @@ class TsallisINFPortfolio:
             raise ValueError("Strategy not initialized; call reset(n_assets) first.")
         if self._active_arm is None or self._hold_counter == 0:
             self._active_arm = self._sample_arm()
+            self._last_chosen_arm = self._active_arm
         arm = self._active_arm
         return [1.0 if idx == arm else 0.0 for idx in range(self._n_assets)]
 
     def update(self, asset_returns: Sequence[float]) -> None:
         rets = _validate_asset_returns(asset_returns, self._n_assets)
         arm = self._active_arm if self._active_arm is not None else self._sample_arm()
+        self._last_chosen_arm = arm
 
         # Bandit feedback: observe ONLY the chosen arm's return.
         self._block_loss_sum += self._bounded_loss(rets[arm])
@@ -619,6 +672,7 @@ class TsallisINFPortfolio:
 
         self._step += 1
         eta_t = self.eta / math.sqrt(float(self._step))
+        self._prev_probs = list(self._probs)
 
         # Zimmert & Seldin (2021) Section 4 Reduced-Variance IW estimator.
         for idx in range(self._n_assets):
