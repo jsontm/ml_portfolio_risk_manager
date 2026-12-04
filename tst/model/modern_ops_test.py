@@ -13,8 +13,10 @@ from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
+    LogBarrierONSPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
+    _cholesky_inverse,
     _solve_log_barrier_simplex,
     _solve_tsallis_half_simplex,
 )
@@ -73,24 +75,27 @@ def test_soft_bayes_exact_buy_and_hold_at_eta_one_and_adaptive() -> None:
 
 def test_dons_sherman_morrison_inverse_parity_and_runtime_budget() -> None:
     ds = generate_regime_stress_dataset(seed=42, n_assets=15)
-    dons = DampedOnlineNewtonPortfolio(beta=1.0, damping=1.0)
+    dons = DampedOnlineNewtonPortfolio(beta=0.25, damping=4.0, scale_damping_by_dim=True)
     res = run_portfolio_backtest(dons, ds, cost_bps=10.0)
+    assert dons._effective_damping == pytest.approx(60.0)
     assert all(abs(sum(w) - 1.0) < 1e-10 for w in res.weights_history)
     assert all(all(wi >= -1e-12 for wi in w) for w in res.weights_history)
 
-    # Verify A_t @ A_t^{-1} == I_d to high precision after 660 rank-1 updates.
+    # Verify A_t @ A_t^{-1} == I_d to machine precision with periodic Cholesky refresh.
     d = ds.n_assets
     mat_a = dons._mat_a
     mat_inv = dons._mat_a_inv
+    mat_inv_exact = _cholesky_inverse(mat_a)
     for i in range(d):
         for j in range(d):
             prod_ij = sum(mat_a[i][k] * mat_inv[k][j] for k in range(d))
             expected = 1.0 if i == j else 0.0
-            assert prod_ij == pytest.approx(expected, abs=1e-9)
+            assert prod_ij == pytest.approx(expected, abs=1e-11)
+            assert mat_inv[i][j] == pytest.approx(mat_inv_exact[i][j], abs=1e-11)
 
-    # Runtime budget check: 1000 steps x 15 assets must execute well under 0.5s.
+    # Runtime budget + 2,000-step drift control check.
     rows = [ds.return_matrix[t % ds.n_periods] for t in range(1000)]
-    dons_bench = DampedOnlineNewtonPortfolio(beta=1.0, damping=1.0)
+    dons_bench = DampedOnlineNewtonPortfolio(beta=0.25, damping=4.0, refresh_interval=250)
     dons_bench.reset(15)
     t_start = time.perf_counter()
     for row in rows:
@@ -98,6 +103,51 @@ def test_dons_sherman_morrison_inverse_parity_and_runtime_budget() -> None:
         dons_bench.update(row)
     elapsed = time.perf_counter() - t_start
     assert elapsed < 0.5, f"DONS took {elapsed:.3f}s for 1000x15 (budget < 0.5s)"
+
+    # At step 1000 (right on a refresh_interval multiple), drift must be < 1e-12.
+    max_err = max(
+        abs(
+            sum(dons_bench._mat_a[i][k] * dons_bench._mat_a_inv[k][j] for k in range(15))
+            - (1.0 if i == j else 0.0)
+        )
+        for i in range(15)
+        for j in range(15)
+    )
+    assert max_err < 1e-12
+
+
+def test_lb_ons_interiority_causality_and_runtime_budget() -> None:
+    ds = generate_regime_stress_dataset(seed=42, n_assets=15)
+    lb_ons = LogBarrierONSPortfolio(beta=0.5, damping_per_asset=2.0, barrier_weight=0.15)
+    res = run_portfolio_backtest(lb_ons, ds, cost_bps=10.0)
+
+    # Strict simplex interiority and non-degenerate adaptation away from equal weight.
+    assert all(abs(sum(w) - 1.0) < 1e-12 for w in res.weights_history)
+    assert all(min(w) > 1e-4 for w in res.weights_history)
+    final_w = res.weights_history[-1]
+    assert max(abs(wi - 1.0 / 15.0) for wi in final_w) > 0.01
+
+    # Strict causality check.
+    t0 = 120
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_pert = run_portfolio_backtest(
+        lb_ons, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
+    # Runtime budget: 1000 x 15 must execute well under 0.5s.
+    rows = [ds.return_matrix[t % ds.n_periods] for t in range(1000)]
+    lb_bench = LogBarrierONSPortfolio(beta=0.5, damping_per_asset=2.0, barrier_weight=0.15)
+    lb_bench.reset(15)
+    t0_s = time.perf_counter()
+    for row in rows:
+        _ = lb_bench.select_weights()
+        lb_bench.update(row)
+    elapsed = time.perf_counter() - t0_s
+    assert elapsed < 0.5, f"LB-ONS took {elapsed:.3f}s for 1000x15 (budget < 0.5s)"
+
 
 
 def test_tsallis_half_simplex_kkt_and_bandit_convergence() -> None:

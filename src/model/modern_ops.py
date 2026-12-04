@@ -277,6 +277,61 @@ def _matvec(mat: Sequence[Sequence[float]], vec: Sequence[float]) -> list[float]
     return [sum(map(mul, row, vec)) for row in mat]
 
 
+def _cholesky_factor(mat: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Compute lower-triangular Cholesky factor ``L`` such that ``L @ L.T == mat`` (SPD)."""
+    n = len(mat)
+    l_mat = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        row_i = l_mat[i]
+        mat_row_i = mat[i]
+        for j in range(i):
+            row_j = l_mat[j]
+            s = sum(row_i[k] * row_j[k] for k in range(j))
+            row_i[j] = (mat_row_i[j] - s) / row_j[j]
+        diag_s = sum(row_i[k] * row_i[k] for k in range(i))
+        row_i[i] = math.sqrt(max(1e-15, mat_row_i[i] - diag_s))
+    return l_mat
+
+
+def _cholesky_solve_with_factor(
+    l_mat: Sequence[Sequence[float]],
+    rhs: Sequence[float],
+) -> list[float]:
+    """Solve ``(L @ L.T) x = rhs`` in ``O(d^2)`` given lower-triangular ``L``."""
+    n = len(rhs)
+    y = [0.0] * n
+    for i in range(n):
+        row_i = l_mat[i]
+        s = sum(row_i[k] * y[k] for k in range(i))
+        y[i] = (rhs[i] - s) / row_i[i]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        s = sum(l_mat[k][i] * x[k] for k in range(i + 1, n))
+        x[i] = (y[i] - s) / l_mat[i][i]
+    return x
+
+
+def _cholesky_inverse(mat: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Compute exact symmetric inverse of SPD ``mat`` via ``L^{-T} @ L^{-1}``."""
+    n = len(mat)
+    l_mat = _cholesky_factor(mat)
+    # Invert lower-triangular L directly into l_inv (also lower-triangular).
+    l_inv = [[0.0] * n for _ in range(n)]
+    for j in range(n):
+        l_inv[j][j] = 1.0 / l_mat[j][j]
+        for i in range(j + 1, n):
+            row_i = l_mat[i]
+            s = sum(row_i[k] * l_inv[k][j] for k in range(j, i))
+            l_inv[i][j] = -s / row_i[i]
+    inv = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i, n):
+            val = sum(l_inv[k][i] * l_inv[k][j] for k in range(j, n))
+            inv[i][j] = val
+            inv[j][i] = val
+    return inv
+
+
 def _project_mahalanobis_simplex(
     y: Sequence[float],
     mat_a: Sequence[Sequence[float]],
@@ -333,17 +388,23 @@ def _project_mahalanobis_simplex(
 class DampedOnlineNewtonPortfolio:
     """Curvature-adaptive Damped Online Newton Step (Hazan et al. 2007; Mhammedi & Rakhlin 2022).
 
-    Maintains ``A_t = damping * I + sum_{s=1}^t g_s g_s^T`` and its exact inverse ``A_t^{-1}``
-    in ``O(d^2)`` per round via Sherman-Morrison rank-1 updates, followed by warm-started
-    FISTA Mahalanobis simplex projection using the exact simplex tangent-space smoothness
-    bound ``L_tan = damping + sum_{s=1}^t ||g_s - mean(g_s) 1||_2^2``.
+    Maintains ``A_t = eff_damping * I + sum_{s=1}^t g_s g_s^T`` and its inverse ``A_t^{-1}``
+    in ``O(d^2)`` per round via Sherman-Morrison rank-1 updates (with periodic exact Cholesky
+    inverse refreshes every ``refresh_interval`` steps to eliminate long-horizon drift),
+    followed by warm-started FISTA Mahalanobis simplex projection using the exact simplex
+    tangent-space smoothness bound ``L_tan = eff_damping + sum_{s=1}^t ||g_s - mean(g_s) 1||_2^2``.
+
+    When ``scale_damping_by_dim=True`` (default), ``eff_damping = damping * n_assets`` so the
+    initial diagonal matches ``||g_t||_2^2 ~ d`` across both small and large universes.
     """
 
     def __init__(
         self,
-        beta: float = 1.0,
+        beta: float = 0.25,
         *,
-        damping: float = 1.0,
+        damping: float = 4.0,
+        scale_damping_by_dim: bool = True,
+        refresh_interval: int = 250,
         max_proj_iter: int = 40,
         proj_tol: float = 1e-8,
         name: str = "damped_ons",
@@ -352,6 +413,8 @@ class DampedOnlineNewtonPortfolio:
             raise ValueError(f"beta must be finite and > 0, got {beta!r}.")
         if not math.isfinite(damping) or damping <= 0.0:
             raise ValueError(f"damping must be finite and > 0, got {damping!r}.")
+        if refresh_interval < 0:
+            raise ValueError(f"refresh_interval must be >= 0, got {refresh_interval!r}.")
         if max_proj_iter < 1:
             raise ValueError(f"max_proj_iter must be >= 1, got {max_proj_iter!r}.")
         if not math.isfinite(proj_tol) or proj_tol <= 0.0:
@@ -359,11 +422,15 @@ class DampedOnlineNewtonPortfolio:
 
         self.beta: float = float(beta)
         self.damping: float = float(damping)
+        self.scale_damping_by_dim: bool = scale_damping_by_dim
+        self.refresh_interval: int = refresh_interval
         self.max_proj_iter: int = max_proj_iter
         self.proj_tol: float = float(proj_tol)
         self._name = name
 
         self._n_assets: int = 0
+        self._step: int = 0
+        self._effective_damping: float = 0.0
         self._weights: list[float] = []
         self._mat_a: list[list[float]] = []
         self._mat_a_inv: list[list[float]] = []
@@ -377,17 +444,20 @@ class DampedOnlineNewtonPortfolio:
         if n_assets < 1:
             raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
         self._n_assets = n_assets
+        self._step = 0
         self._weights = [1.0 / float(n_assets)] * n_assets
+        eff_damping = self.damping * float(n_assets) if self.scale_damping_by_dim else self.damping
+        self._effective_damping = eff_damping
         self._mat_a = [
-            [self.damping if i == j else 0.0 for j in range(n_assets)]
+            [eff_damping if i == j else 0.0 for j in range(n_assets)]
             for i in range(n_assets)
         ]
-        inv_damp = 1.0 / self.damping
+        inv_damp = 1.0 / eff_damping
         self._mat_a_inv = [
             [inv_damp if i == j else 0.0 for j in range(n_assets)]
             for i in range(n_assets)
         ]
-        self._tangent_lipschitz = self.damping
+        self._tangent_lipschitz = eff_damping
 
     def select_weights(self) -> list[float]:
         if self._n_assets < 1:
@@ -403,6 +473,7 @@ class DampedOnlineNewtonPortfolio:
         )
         inv_rel = -1.0 / portfolio_rel
         grad = [rel * inv_rel for rel in x_t]
+        self._step += 1
 
         # Exact O(d^2) rank-1 update to A_t and Sherman-Morrison update to A_t^{-1}.
         u = _matvec(self._mat_a_inv, grad)
@@ -426,6 +497,10 @@ class DampedOnlineNewtonPortfolio:
                 new_inv = row_inv[j] - ui_scaled * u[j]
                 row_inv[j] = new_inv
                 mat_inv[j][i] = new_inv
+
+        if self.refresh_interval > 0 and self._step % self.refresh_interval == 0:
+            self._mat_a_inv = _cholesky_inverse(mat_a)
+            mat_inv = self._mat_a_inv
 
         # Exact simplex tangent-space smoothness upper bound (orthogonal to 1_d).
         mean_g = sum(grad) / float(d)
@@ -458,6 +533,117 @@ class DampedOnlineNewtonPortfolio:
             max_iter=self.max_proj_iter,
             tol=self.proj_tol,
         )
+
+
+class LogBarrierONSPortfolio:
+    """Log-Barrier-Augmented Online Newton Step (LB-ONS; Mhammedi & Rakhlin, NeurIPS 2022).
+
+    Combines second-order empirical gradient curvature ``G_t = (damping_per_asset * d) I +
+    sum_{s=1}^t g_s g_s^T`` with the self-concordant log-barrier Hessian
+    ``barrier_weight * diag(1 / w_i^2)`` to form ``H_t = G_t + barrier_weight * diag(1 / w_i^2)``.
+    Solves the exact simplex-tangent Newton direction via Cholesky factorization and enforces
+    strict simplex interiority (``w_i > 0``) via backtracking line search—eliminating boundary
+    corner-collapse and Mahalanobis projection stall in regime-switching markets.
+    """
+
+    def __init__(
+        self,
+        *,
+        beta: float = 0.5,
+        damping_per_asset: float = 2.0,
+        barrier_weight: float = 0.15,
+        min_weight: float = 1e-4,
+        name: str = "lb_ons",
+    ) -> None:
+        if not math.isfinite(beta) or beta <= 0.0:
+            raise ValueError(f"beta must be finite and > 0, got {beta!r}.")
+        if not math.isfinite(damping_per_asset) or damping_per_asset <= 0.0:
+            raise ValueError(
+                f"damping_per_asset must be finite and > 0, got {damping_per_asset!r}."
+            )
+        if not math.isfinite(barrier_weight) or barrier_weight < 0.0:
+            raise ValueError(f"barrier_weight must be finite and >= 0, got {barrier_weight!r}.")
+        if not math.isfinite(min_weight) or min_weight <= 0.0:
+            raise ValueError(f"min_weight must be finite and > 0, got {min_weight!r}.")
+
+        self.beta: float = float(beta)
+        self.damping_per_asset: float = float(damping_per_asset)
+        self.barrier_weight: float = float(barrier_weight)
+        self.min_weight: float = float(min_weight)
+        self._name = name
+
+        self._n_assets: int = 0
+        self._weights: list[float] = []
+        self._mat_g: list[list[float]] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reset(self, n_assets: int) -> None:
+        if n_assets < 1:
+            raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
+        self._n_assets = n_assets
+        self._weights = [1.0 / float(n_assets)] * n_assets
+        base = self.damping_per_asset * float(n_assets)
+        self._mat_g = [
+            [base if i == j else 0.0 for j in range(n_assets)]
+            for i in range(n_assets)
+        ]
+
+    def select_weights(self) -> list[float]:
+        if self._n_assets < 1:
+            raise ValueError("Strategy not initialized; call reset(n_assets) first.")
+        return list(self._weights)
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        d = self._n_assets
+        if d == 1:
+            return
+
+        x_t = [max(_MIN_PRICE_RELATIVE, 1.0 + r) for r in rets]
+        portfolio_rel = max(
+            _MIN_PRICE_RELATIVE,
+            sum(map(operator.mul, self._weights, x_t)),
+        )
+        inv_rel = -1.0 / portfolio_rel
+        grad = [rel * inv_rel for rel in x_t]
+
+        mat_g = self._mat_g
+        for i in range(d):
+            gi = grad[i]
+            row = mat_g[i]
+            for j in range(i, d):
+                val = row[j] + gi * grad[j]
+                row[j] = val
+                mat_g[j][i] = val
+
+        # Local barrier-augmented Hessian H_t = G_t + barrier_weight * diag(1 / w_i^2).
+        h_mat = [list(row) for row in mat_g]
+        if self.barrier_weight > 0.0:
+            bw = self.barrier_weight
+            for i, wi in enumerate(self._weights):
+                h_mat[i][i] += bw / max(1e-8, wi * wi)
+
+        # Single Cholesky factorization for both H_t^{-1} g_t and H_t^{-1} 1.
+        l_mat = _cholesky_factor(h_mat)
+        d_grad = _cholesky_solve_with_factor(l_mat, grad)
+        d_ones = _cholesky_solve_with_factor(l_mat, [1.0] * d)
+        lam = sum(d_grad) / max(1e-15, sum(d_ones))
+
+        inv_beta = 1.0 / self.beta
+        step_dir = [-(dg - lam * do) * inv_beta for dg, do in zip(d_grad, d_ones, strict=True)]
+
+        floor = min(self.min_weight, 0.1 / float(d))
+        alpha = 1.0
+        for _ in range(16):
+            cand = [w + alpha * sd for w, sd in zip(self._weights, step_dir, strict=True)]
+            if min(cand) > floor:
+                total = sum(cand)
+                self._weights = [c / total for c in cand]
+                return
+            alpha *= 0.5
 
 
 def _solve_tsallis_half_simplex(

@@ -6,6 +6,7 @@ from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
+    LogBarrierONSPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "FollowTheLeaderPortfolio",
     "FollowTheRegularizedLeader",
     "LogBarrierFTRLPortfolio",
+    "LogBarrierONSPortfolio",
     "OnlineFeatureExtractor",
     "PortfolioStrategy",
     "RiskManagedPortfolio",
