@@ -29,6 +29,7 @@ FAMILY_COLORS: dict[str, str] = {
     "FTL": "#d97706",
     "Simplex OCO": "#2563eb",
     "Modern OPS": "#ea580c",
+    "Risk Parity": "#0891b2",
     "Meta-Allocator": "#9333ea",
     "FTRL Predictor": "#7c3aed",
     "Friction-Aware": "#e11d48",
@@ -39,6 +40,8 @@ FAMILY_COLORS: dict[str, str] = {
 
 FRONTIER_PRIORITY_STRATEGIES: tuple[str, ...] = (
     "composite_lb_ftrl",
+    "dynamic_lb_ftrl",
+    "online_erc",
     "vb_ftrl",
     "aci_cvar_eg",
     "fixed_share_adahedge",
@@ -360,15 +363,15 @@ def plot_cumulative_returns(
 
     candidate_featured: list[tuple[str, str, str, float, float]] = [
         ("equal_weight", "#1e293b", "--", 2.2, 0.95),
-        ("composite_lb_ftrl", "#be123c", "-", 2.4, 0.98),
-        ("vb_ftrl", "#4f46e5", "-", 2.25, 0.96),
-        ("fixed_share_adahedge", "#7e22ce", "-", 2.15, 0.95),
-        ("exponentiated_gradient", "#2563eb", "-", 1.95, 0.90),
-        ("turnover_reg_ftrl_opg", "#e11d48", "-.", 1.85, 0.88),
-        ("risk_managed_eg", "#059669", "-", 2.05, 0.93),
-        ("aci_cvar_eg", "#0d9488", "-", 2.3, 0.98),
-        ("ftl_simplex_bcrp", "#d97706", ":", 1.65, 0.82),
-        ("tsallis_inf_bandit", "#dc2626", "-", 1.65, 0.85),
+        ("composite_lb_ftrl", "#be123c", "-", 2.35, 0.98),
+        ("dynamic_lb_ftrl", "#db2777", "-.", 2.15, 0.96),
+        ("vb_ftrl", "#4f46e5", "-", 2.15, 0.95),
+        ("online_erc", "#0891b2", "-", 2.15, 0.95),
+        ("fixed_share_adahedge", "#7e22ce", "-", 2.05, 0.94),
+        ("exponentiated_gradient", "#2563eb", "-", 1.9, 0.88),
+        ("risk_managed_eg", "#059669", "-", 2.0, 0.92),
+        ("aci_cvar_eg", "#0d9488", "-", 2.25, 0.98),
+        ("tsallis_inf_bandit", "#dc2626", ":", 1.65, 0.84),
     ]
 
     for ax_idx, (ax, (ds_key, ds_title)) in enumerate(zip(axes, ds_list, strict=True)):
@@ -481,11 +484,11 @@ def plot_drawdowns(
 
     dd_candidates: list[tuple[str, str, str, float]] = [
         ("equal_weight", "#1e293b", "--", 2.0),
-        ("composite_lb_ftrl", "#be123c", "-", 1.7),
+        ("composite_lb_ftrl", "#be123c", "-", 1.65),
+        ("online_erc", "#0891b2", "-.", 2.0),
         ("fixed_share_adahedge", "#7e22ce", "-", 1.85),
-        ("risk_managed_eg", "#059669", "-", 2.2),
-        ("aci_risk_eg", "#14b8a6", "-.", 1.9),
-        ("aci_cvar_eg", "#0d9488", "-", 2.4),
+        ("risk_managed_eg", "#059669", "-", 2.15),
+        ("aci_cvar_eg", "#0d9488", "-", 2.35),
         ("epsilon_greedy_0.1", "#dc2626", ":", 1.5),
     ]
 
@@ -534,8 +537,8 @@ def plot_drawdowns(
         lines = ["Max Drawdown"]
         for key, disp in (
             ("aci_cvar_eg", "ACI-CVaR EG "),
-            ("aci_risk_eg", "ACI-VaR EG  "),
             ("risk_managed_eg", "Risk-Mgd EG "),
+            ("online_erc", "Online ERC  "),
             ("fixed_share_adahedge", "FS-AdaHedge "),
             ("equal_weight", "Equal-Weight"),
             ("epsilon_greedy_0.1", "Eps-Greedy  "),
@@ -850,8 +853,14 @@ def plot_metrics_and_turnover_breakdown(
     cost_sorted = sorted(cost_strats, key=lambda s: float(s["total_cost_drag"]), reverse=True)
     # Show top 12 highest-drag/friction-relevant strategies when > 14 to keep bars super legible
     if len(cost_sorted) > 14:
-        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:10]]
-        for must_have in ("composite_lb_ftrl", "aci_cvar_eg", "equal_weight"):
+        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:8]]
+        for must_have in (
+            "composite_lb_ftrl",
+            "dynamic_lb_ftrl",
+            "online_erc",
+            "aci_cvar_eg",
+            "equal_weight",
+        ):
             if must_have not in selected_names and any(
                 str(s["strategy_name"]) == must_have for s in cost_sorted
             ):
