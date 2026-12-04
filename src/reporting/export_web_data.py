@@ -551,10 +551,16 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
     """Recompute exact net returns & costs for a cost-agnostic strategy at ``cost_bps``.
 
     Because a cost-agnostic strategy's weights, gross returns, and drifted one-way
-    turnovers are strictly invariant to ``cost_bps``, re-evaluating transaction costs
-    is bit-for-bit equivalent to re-running ``run_portfolio_backtest`` while cutting
-    multi-bps export runtime by >3x.
+    turnovers are strictly invariant to ``cost_bps`` under linear proportional costs,
+    re-evaluating transaction costs is bit-for-bit equivalent to re-running
+    ``run_portfolio_backtest`` while cutting multi-bps export runtime by >3x.
     """
+    if not result.is_linear_cost:
+        raise ValueError(
+            "Cannot reprice a BacktestResult generated under a nonlinear CostModel; "
+            "re-run run_portfolio_backtest instead."
+        )
+
     cost_rate = cost_bps / 10_000.0
     tx_costs: list[float] = []
     net_rets: list[float] = []
@@ -583,6 +589,8 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
         cumulative_net_returns=tuple(cum_net),
         chosen_assets=result.chosen_assets,
         risk_free_returns=result.risk_free_returns,
+        is_linear_cost=True,
+        execution_lag=result.execution_lag,
     )
 
 

@@ -1396,6 +1396,7 @@ class AdaHedgeMetaPortfolio:
         self.experts: tuple[PortfolioStrategy, ...] = expert_tuple
         self.cost_bps_hint: float = float(cost_bps_hint)
         self.cash_daily_return: float = float(cash_daily_return)
+        self._active_cash_daily_return: float = float(cash_daily_return)
         self.share_alpha: float = float(share_alpha)
         self._name = name
 
@@ -1415,6 +1416,18 @@ class AdaHedgeMetaPortfolio:
     def expert_weights(self) -> list[float]:
         """Current AdaHedge probability weights across child experts."""
         return list(self._expert_weights)
+
+    def set_cash_daily_return(self, cash_daily_return: float) -> None:
+        """Set the realized daily cash yield strictly after ``select_weights()``."""
+        if not math.isfinite(cash_daily_return):
+            raise ValueError(
+                f"cash_daily_return must be finite, got {cash_daily_return!r}."
+            )
+        self._active_cash_daily_return = float(cash_daily_return)
+        for expert in self.experts:
+            child_hook = getattr(expert, "set_cash_daily_return", None)
+            if callable(child_hook):
+                child_hook(self._active_cash_daily_return)
 
     def _compute_expert_weights(self) -> tuple[list[float], float | None]:
         k = len(self.experts)
@@ -1445,6 +1458,7 @@ class AdaHedgeMetaPortfolio:
         if n_assets < 1:
             raise ValueError(f"n_assets must be >= 1, got {n_assets!r}.")
         self._n_assets = n_assets
+        self._active_cash_daily_return = self.cash_daily_return
         k = len(self.experts)
         for expert in self.experts:
             expert.reset(n_assets)
@@ -1481,6 +1495,7 @@ class AdaHedgeMetaPortfolio:
         rets = _validate_asset_returns(asset_returns, self._n_assets)
         q_weights, eta_t = self._compute_expert_weights()
         cost_rate = self.cost_bps_hint / 10_000.0
+        cash_ret = self._active_cash_daily_return
         losses: list[float] = []
 
         for k_idx, (expert, alloc) in enumerate(
@@ -1488,7 +1503,7 @@ class AdaHedgeMetaPortfolio:
         ):
             cash_w = max(0.0, 1.0 - sum(alloc))
             gross_ret = (
-                sum(map(operator.mul, alloc, rets)) + cash_w * self.cash_daily_return
+                sum(map(operator.mul, alloc, rets)) + cash_w * cash_ret
             )
 
             prev_drift = self._child_drifted[k_idx]
@@ -1508,7 +1523,7 @@ class AdaHedgeMetaPortfolio:
                     w * (1.0 + r) / denom for w, r in zip(alloc, rets, strict=True)
                 ]
                 self._child_drifted_cash[k_idx] = (
-                    cash_w * (1.0 + self.cash_daily_return) / denom
+                    cash_w * (1.0 + cash_ret) / denom
                 )
             else:
                 self._child_drifted[k_idx] = [0.0] * self._n_assets

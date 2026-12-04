@@ -35,6 +35,7 @@ from src.model.portfolio_oco import (
 )
 from src.reporting.metrics import (
     BacktestResult,
+    CostModel,
     PortfolioMetrics,
     apply_multiple_testing_adjustments,
     compute_portfolio_metrics,
@@ -150,9 +151,12 @@ class DatasetBenchmarkReport:
     metrics: tuple[PortfolioMetrics, ...]
     written_files: tuple[str, ...]
     has_risk_free: bool = False
+    execution_lag: int = 0
+    include_cash_asset: bool = False
+    cost_model: CostModel | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "dataset": self.dataset_name,
             "tickers": list(self.tickers),
             "start_date": self.start_date,
@@ -164,9 +168,14 @@ class DatasetBenchmarkReport:
             "mc_mean_return": self.mc_mean_return,
             "anomaly_count": self.anomaly_count,
             "has_risk_free": self.has_risk_free,
+            "execution_lag": self.execution_lag,
+            "include_cash_asset": self.include_cash_asset,
             "strategies": [m.to_dict() for m in self.metrics],
             "written_files": list(self.written_files),
         }
+        if self.cost_model is not None and not self.cost_model.is_linear_only:
+            payload["cost_model"] = self.cost_model.to_dict()
+        return payload
 
 
 def build_default_strategies(
@@ -500,6 +509,9 @@ def run_dataset_benchmark(
     dataset_name: str,
     *,
     cost_bps: float = 0.0,
+    cost_model: CostModel | None = None,
+    execution_lag: int = 0,
+    include_cash_asset: bool = False,
     mc_trials: int = 500,
     seed: int = 42,
     suite: Literal["all", "legacy"] = "all",
@@ -516,11 +528,15 @@ def run_dataset_benchmark(
         modern_etfs_csv=modern_etfs_csv,
         max_entries=max_entries,
     )
+    if include_cash_asset:
+        dataset = dataset.with_cash_asset()
+
+    effective_linear_bps = cost_model.linear_bps if cost_model is not None else cost_bps
 
     mc_returns = simulate_random_choice_baseline(
         dataset.return_matrix,
         n_trials=mc_trials,
-        cost_bps=cost_bps,
+        cost_bps=effective_linear_bps,
         seed=seed,
     )
     sorted_mc = sorted(mc_returns)
@@ -532,10 +548,18 @@ def run_dataset_benchmark(
     )
     mc_mean = sum(mc_returns) / float(len(mc_returns))
 
-    strategies = build_default_strategies(seed=seed, cost_bps=cost_bps, suite=suite)
+    strategies = build_default_strategies(
+        seed=seed, cost_bps=effective_linear_bps, suite=suite
+    )
     results_by_key: dict[str, BacktestResult] = {}
     for key, strategy in strategies:
-        results_by_key[key] = run_portfolio_backtest(strategy, dataset, cost_bps=cost_bps)
+        results_by_key[key] = run_portfolio_backtest(
+            strategy,
+            dataset,
+            cost_bps=effective_linear_bps,
+            cost_model=cost_model,
+            execution_lag=execution_lag,
+        )
 
     ew_result = results_by_key["equal_weight"]
     metrics_list: list[PortfolioMetrics] = []
@@ -575,7 +599,13 @@ def run_dataset_benchmark(
             initial_exploration=True,
             name=f"epsilon_greedy_{eps:g}",
         )
-        eg_res = run_portfolio_backtest(eg_strategy, dataset, cost_bps=cost_bps)
+        eg_res = run_portfolio_backtest(
+            eg_strategy,
+            dataset,
+            cost_bps=effective_linear_bps,
+            cost_model=cost_model,
+            execution_lag=execution_lag,
+        )
         sweep_results.append((eps, eg_res))
 
     if write_outputs:
@@ -591,7 +621,7 @@ def run_dataset_benchmark(
         start_date=dataset.start_date,
         end_date=dataset.end_date,
         n_periods=dataset.n_periods,
-        cost_bps=cost_bps,
+        cost_bps=effective_linear_bps,
         mc_trials=mc_trials,
         mc_median_return=mc_median,
         mc_mean_return=mc_mean,
@@ -599,6 +629,9 @@ def run_dataset_benchmark(
         metrics=tuple(metrics_list),
         written_files=tuple(written_files),
         has_risk_free=dataset.risk_free_returns is not None,
+        execution_lag=execution_lag,
+        include_cash_asset=include_cash_asset,
+        cost_model=cost_model,
     )
 
 
@@ -606,6 +639,9 @@ def run_benchmark_suite(
     dataset_names: Sequence[str] | None = None,
     *,
     cost_bps: float = 0.0,
+    cost_model: CostModel | None = None,
+    execution_lag: int = 0,
+    include_cash_asset: bool = False,
     mc_trials: int = 500,
     seed: int = 42,
     suite: Literal["all", "legacy"] = "all",
@@ -625,6 +661,9 @@ def run_benchmark_suite(
         run_dataset_benchmark(
             name,
             cost_bps=cost_bps,
+            cost_model=cost_model,
+            execution_lag=execution_lag,
+            include_cash_asset=include_cash_asset,
             mc_trials=mc_trials,
             seed=seed,
             suite=suite,
@@ -637,13 +676,18 @@ def run_benchmark_suite(
         for name in names
     ]
 
+    effective_linear_bps = cost_model.linear_bps if cost_model is not None else cost_bps
     summary: dict[str, Any] = {
-        "cost_bps": cost_bps,
+        "cost_bps": effective_linear_bps,
+        "execution_lag": execution_lag,
+        "include_cash_asset": include_cash_asset,
         "mc_trials": mc_trials,
         "seed": seed,
         "suite": suite,
         "datasets": {report.dataset_name: report.to_dict() for report in reports},
     }
+    if cost_model is not None and not cost_model.is_linear_only:
+        summary["cost_model"] = cost_model.to_dict()
 
     if write_outputs:
         out_path = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR

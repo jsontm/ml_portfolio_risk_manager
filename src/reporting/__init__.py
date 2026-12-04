@@ -9,6 +9,7 @@ from src.reporting.main_report import (
 )
 from src.reporting.metrics import (
     BacktestResult,
+    CostModel,
     PortfolioMetrics,
     compute_portfolio_metrics,
     paired_t_test,
@@ -28,6 +29,7 @@ from src.reporting.report_helpers import (
 __all__ = [
     "DATASETS",
     "BacktestResult",
+    "CostModel",
     "DatasetBenchmarkReport",
     "PortfolioMetrics",
     "build_default_strategies",
