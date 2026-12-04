@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ML Portfolio Risk Manager — Interactive Backtest Explorer</title>
+    <title>ML Portfolio Risk Manager — Interactive Backtest Explorer &amp; Quant Lab</title>
     <meta
       name="description"
-      content="Interactive strictly causal backtest explorer comparing 25 classical & post-2019 Online Portfolio Selection, Volumetric-Barrier FTRL (2025), Composite Cost LB-FTRL, LB-ONS, conformal VaR/CVaR (DtACI), maximally coupled Tsallis-INF, and Fixed-Share AdaHedge strategies across multiple transaction-cost regimes."
+      content="Interactive strictly causal backtest explorer and Quant Lab comparing 27 classical &amp; modern Online Portfolio Selection, Multi-Scale Dynamic LB-FTRL, Online Risk Parity (Spinu ERC), Volumetric-Barrier FTRL (2025), Composite Cost LB-FTRL, conformal VaR/CVaR (DtACI), and Fixed-Share AdaHedge strategies with anytime-valid Numeraire E-Processes and e-BH FDR tests."
     />
     <link
       rel="icon"
@@ -27,15 +27,15 @@
           <p class="eyebrow">
             <span>Online Portfolio Selection</span>
             <span class="eyebrow-sep" aria-hidden="true">/</span>
-            <span>Conformal Risk &amp; Strictly Causal Backtests</span>
+            <span>Anytime-Valid Inference &amp; Quant Lab</span>
           </p>
           <h1 class="page-title">ML Portfolio Risk Manager</h1>
           <p class="page-subtitle">
-            Compare 25 zero-lookahead strategies—spanning classical OCO, Optimistic &amp;
-            Composite-Cost Log-Barrier FTRL, Volumetric-Barrier FTRL (2025), Soft-Bayes,
-            Dim-Scaled Damped ONS &amp; LB-ONS, Maximally Coupled Tsallis-INF, DtACI Conformal
-            VaR/CVaR, and Fixed-Share AdaHedge—across four transaction-cost regimes with
-            Newey-West HAC, Deflated Sharpe, and FDR tests.
+            Compare 27 zero-lookahead strategies—spanning Multi-Scale Dynamic &amp;
+            Composite-Cost LB-FTRL, Online Risk Parity (Spinu ERC), Volumetric-Barrier FTRL (2025),
+            Damped ONS &amp; LB-ONS, Maximally Coupled Tsallis-INF, DtACI Conformal VaR/CVaR,
+            and Fixed-Share AdaHedge—across four transaction-cost regimes with Numeraire E-Processes,
+            e-BH / BH FDR, Newey-West HAC, and live Quant Lab stress testing.
           </p>
         </div>
 
@@ -70,7 +70,7 @@
       </header>
 
       <main class="explorer-panel" aria-label="Interactive backtest explorer">
-        <!-- Top control bar: Dataset Tabs + Cost BPS Switcher + View Switcher -->
+        <!-- Top control bar: Dataset Tabs + Cost BPS Switcher + 7-Tab View Switcher -->
         <div class="toolbar">
           <div class="toolbar-left">
             <div
@@ -91,7 +91,7 @@
             </div>
           </div>
 
-          <div class="control-group" role="tablist" aria-label="Chart view">
+          <div class="control-group view-tabs" role="tablist" aria-label="Chart view">
             <button
               type="button"
               role="tab"
@@ -152,6 +152,16 @@
             >
               Metrics
             </button>
+            <button
+              type="button"
+              role="tab"
+              id="view-tab-quant-lab"
+              class="seg-btn"
+              data-view="quant_lab"
+              aria-selected="false"
+            >
+              Quant Lab
+            </button>
           </div>
         </div>
 
@@ -204,13 +214,44 @@
         <!-- Strategy preset + toggle bar (shown on multi-strategy chart views) -->
         <section id="strategy-controls" class="strategy-controls" aria-label="Strategy filters">
           <div class="preset-row">
-            <span class="preset-label">Presets:</span>
-            <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
-            <button type="button" class="preset-btn" data-preset="modern_ops">Modern OPS</button>
-            <button type="button" class="preset-btn" data-preset="risk">Risk Controls</button>
-            <button type="button" class="preset-btn" data-preset="friction">Friction-Aware</button>
-            <button type="button" class="preset-btn" data-preset="bandits">Bandits</button>
-            <button type="button" class="preset-btn" data-preset="all">All 25</button>
+            <div class="preset-group">
+              <span class="preset-label">Presets:</span>
+              <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
+              <button type="button" class="preset-btn" data-preset="modern_ops">Modern OPS</button>
+              <button type="button" class="preset-btn" data-preset="risk">Risk &amp; Parity</button>
+              <button type="button" class="preset-btn" data-preset="friction">Friction-Aware</button>
+              <button type="button" class="preset-btn" data-preset="bandits">Bandits</button>
+              <button type="button" class="preset-btn" data-preset="all">All 27</button>
+            </div>
+
+            <div
+              id="return-mode-group"
+              class="control-group control-group-compact return-mode-group"
+              role="radiogroup"
+              aria-label="Return chart display mode"
+            >
+              <button
+                type="button"
+                role="radio"
+                id="return-mode-wealth"
+                class="seg-btn"
+                data-return-mode="wealth"
+                aria-checked="true"
+              >
+                Cumulative Wealth
+              </button>
+              <button
+                type="button"
+                role="radio"
+                id="return-mode-eprocess"
+                class="seg-btn"
+                data-return-mode="eprocess"
+                aria-checked="false"
+                title="Anytime-valid Numeraire Relative Wealth E-Process (W_t / W_t^EW, log scale)"
+              >
+                Alpha E-Process (W / W_EW)
+              </button>
+            </div>
           </div>
           <div id="strategy-chips" class="chip-grid" role="group" aria-label="Toggle strategies"></div>
         </section>
@@ -225,6 +266,64 @@
           <div id="allocation-legend" class="alloc-legend" aria-label="Asset allocation legend"></div>
         </section>
 
+        <!-- Quant Lab controls (shown only in Quant Lab tab) -->
+        <section id="quant-lab-controls" class="quant-lab-controls hidden" aria-label="Quant Lab workbench">
+          <div class="ql-header">
+            <div class="control-group control-group-compact" role="tablist" aria-label="Quant Lab mode">
+              <button
+                type="button"
+                role="tab"
+                id="ql-tab-blend"
+                class="seg-btn"
+                data-ql-mode="blend"
+                aria-selected="true"
+              >
+                Blend Composer
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="ql-tab-stress"
+                class="seg-btn"
+                data-ql-mode="stress"
+                aria-selected="false"
+              >
+                Stress Fan (Block Bootstrap)
+              </button>
+            </div>
+
+            <div id="ql-blend-actions" class="ql-actions">
+              <div class="control-group control-group-compact" role="radiogroup" aria-label="Blend rebalancing">
+                <button type="button" role="radio" class="seg-btn" data-rebal="daily_rebal" aria-checked="true">
+                  Daily Rebal
+                </button>
+                <button type="button" role="radio" class="seg-btn" data-rebal="buy_and_hold" aria-checked="false">
+                  Buy &amp; Hold
+                </button>
+              </div>
+              <button type="button" class="preset-btn" data-ql-preset="v4_triad">v4 Triad</button>
+              <button type="button" class="preset-btn" data-ql-preset="ops_conformal">OPS + CVaR</button>
+              <button type="button" class="preset-btn" data-ql-preset="all_weather">All-Weather</button>
+              <button type="button" id="ql-add-slot-btn" class="subtle-btn">+ Slot</button>
+            </div>
+
+            <div id="ql-stress-actions" class="ql-actions hidden">
+              <label for="ql-stress-select" class="preset-label">Target:</label>
+              <select id="ql-stress-select" class="alloc-select"></select>
+              <label for="ql-block-select" class="preset-label">Block L:</label>
+              <select id="ql-block-select" class="alloc-select ql-select-compact">
+                <option value="5">5d</option>
+                <option value="10" selected>10d</option>
+                <option value="20">20d</option>
+              </select>
+              <button type="button" id="ql-reseed-btn" class="subtle-btn">Reseed</button>
+            </div>
+          </div>
+
+          <div id="ql-blend-slots" class="ql-slots-grid"></div>
+          <div id="ql-readout" class="ql-readout" aria-live="polite"></div>
+        </section>
+
         <!-- Interactive chart canvas stage -->
         <section id="chart-stage" class="chart-stage" aria-label="Interactive performance chart">
           <canvas id="main-chart" class="chart-canvas"></canvas>
@@ -232,7 +331,7 @@
           <div id="chart-loading" class="chart-loading">Loading backtest data...</div>
         </section>
 
-        <!-- Sortable Metrics & Costs Table view -->
+        <!-- Sortable 14-Column Metrics & Costs Table view -->
         <section id="table-stage" class="table-stage hidden" aria-label="Strategy metrics table">
           <div class="table-scroll">
             <table class="metrics-table">
@@ -250,6 +349,7 @@
                   <th data-sort="total_cost_drag" class="num">Drag</th>
                   <th data-sort="newey_west_p_value_vs_ew" class="num" title="Two-sided Newey-West HAC paired t-test p-value vs Equal-Weight">pHAC</th>
                   <th data-sort="bh_q_value_vs_ew" class="num" title="Benjamini-Hochberg FDR-adjusted q-value vs Equal-Weight">qBH</th>
+                  <th data-sort="e_value_vs_ew" class="num" title="Anytime-valid Numeraire Betting E-Value (W_T / W_T^EW) vs Equal-Weight; hover or badge shows Wang-Ramdas e-BH FDR q-value">E-Val</th>
                   <th data-sort="mc_random_p_value" class="num">p(MC)</th>
                 </tr>
               </thead>
@@ -261,7 +361,7 @@
         <!-- Clean attribution footer -->
         <footer class="panel-footer">
           <span class="footer-note">
-            Zero-lookahead daily simulation · Honest multi-bps sweeps · Pure Python 3.10+ stdlib engine
+            Zero-lookahead daily simulation · Numeraire E-Processes &amp; e-BH · Pure Python 3.10+ stdlib engine
           </span>
           <a
             href="https://github.com/jsontm/ml_portfolio_risk_manager"
@@ -284,6 +384,6 @@
       </main>
     </div>
 
-    <script src="./app.js" defer></script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>

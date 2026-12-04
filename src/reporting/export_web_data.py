@@ -127,7 +127,7 @@ DATASET_METADATA: dict[str, dict[str, Any]] = {
         "title": "Modern Cross-Asset ETFs (2019-2026)",
         "subtitle": (
             "9 liquid cross-asset ETFs (equities, Treasuries, gold, commodities, REITs) "
-            "with time-varying FRED 3M T-bill yields"
+            "with time-varying 3M T-bill yields (FRED DTB3 / Yahoo ^IRX)"
         ),
         "regime_presets": [
             {"id": "full", "label": "Full", "start": None, "end": None},
@@ -223,7 +223,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "Dynamic LB-FTRL",
         "family": "Modern OPS",
         "csv_template": "dynamic_lb_ftrl_{ds}_stocks.csv",
-        "featured": False,
+        "featured": True,
         "dashed": False,
     },
     "soft_bayes": {
@@ -263,7 +263,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "Online ERC",
         "family": "Risk Parity",
         "csv_template": "online_erc_{ds}_stocks.csv",
-        "featured": False,
+        "featured": True,
         "dashed": False,
     },
     "adahedge_meta": {
@@ -295,7 +295,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "TReg FTRL",
         "family": "Friction-Aware",
         "csv_template": "turnover_reg_ftrl_opg_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "ftrl_rda": {
@@ -327,7 +327,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "Risk-Mgd EG",
         "family": "Risk-Managed",
         "csv_template": "risk_managed_eg_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "risk_managed_ftrl_entropic": {
