@@ -11,12 +11,15 @@ import pytest
 from src.data.synthetic import generate_regime_stress_dataset
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
+    CompositeCostLBFTRLPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
     LogBarrierONSPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
+    VolumetricBarrierFTRLPortfolio,
     _cholesky_inverse,
+    _solve_composite_log_barrier_simplex,
     _solve_log_barrier_simplex,
     _solve_tsallis_half_simplex,
 )
@@ -386,6 +389,133 @@ def test_fixed_share_adahedge_scale_invariance_floor_and_regime_recovery() -> No
         fs_causal, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
     )
     assert res_a.weights_history[: t0 + 1] == res_b.weights_history[: t0 + 1]
+
+
+def test_composite_cost_lb_ftrl_kkt_zero_cost_parity_turnover_and_causality() -> None:
+    # 1. Exact KKT optimality check on _solve_composite_log_barrier_simplex.
+    cum_grad = [-14.0, -10.5, -12.0, -9.8]
+    numerators = [0.25, 0.30, 0.20, 0.28]
+    anchor = [0.40, 0.25, 0.20, 0.15]
+    lam = 0.35
+    w = _solve_composite_log_barrier_simplex(cum_grad, numerators, anchor, penalty=lam)
+    assert sum(w) == pytest.approx(1.0, abs=1e-12)
+    assert all(wi > 0.0 for wi in w)
+
+    # KKT: c_i / w_i - L_i == nu + lam*s_i where s_i = +1 (w_i > a_i), -1 (w_i < a_i), [-1,1] (eq).
+    nus: list[float] = []
+    for wi, ci, li, ai in zip(w, numerators, cum_grad, anchor, strict=True):
+        if wi > ai + 1e-10:
+            nus.append(ci / wi - li - lam)
+        elif wi < ai - 1e-10:
+            nus.append(ci / wi - li + lam)
+    assert nus, "Expected at least one moved coordinate"
+    nu = sum(nus) / float(len(nus))
+    for val in nus:
+        assert val == pytest.approx(nu, abs=1e-10)
+    for wi, ci, li, ai in zip(w, numerators, cum_grad, anchor, strict=True):
+        if abs(wi - ai) <= 1e-10:
+            assert abs((ci / wi - li) - nu) <= lam + 1e-10
+
+    # Zero-trade fast path: large penalty holds exact anchor.
+    w_hold = _solve_composite_log_barrier_simplex(cum_grad, numerators, anchor, penalty=10.0)
+    assert w_hold == pytest.approx(anchor, abs=1e-13)
+
+    # 2. Exact zero-cost parity: CompositeCostLBFTRL(turnover_penalty=0) == LogBarrierFTRL.
+    ds = generate_regime_stress_dataset(seed=42, n_assets=8)
+    res_base = run_portfolio_backtest(LogBarrierFTRLPortfolio(eta=1.5), ds, cost_bps=10.0)
+    res_zero = run_portfolio_backtest(
+        CompositeCostLBFTRLPortfolio(eta=1.5, turnover_penalty=0.0), ds, cost_bps=10.0
+    )
+    for w_a, w_b in zip(res_base.weights_history, res_zero.weights_history, strict=True):
+        assert w_a == pytest.approx(w_b, abs=1e-12)
+
+    # 3. Cost-aware composite mode cuts turnover materially while staying strictly interior.
+    comp = CompositeCostLBFTRLPortfolio(eta=1.5, cost_bps_hint=10.0)
+    res_comp = run_portfolio_backtest(comp, ds, cost_bps=10.0)
+    assert all(min(row) > 0.0 for row in res_comp.weights_history)
+    assert sum(res_comp.turnovers) < 0.40 * sum(res_base.turnovers)
+
+    # 4. Strict causality check.
+    t0 = 120
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_pert = run_portfolio_backtest(
+        comp, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res_comp.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
+    # 5. Runtime budget: 1000 x 15 well under 0.5s.
+    ds15 = generate_regime_stress_dataset(seed=42, n_assets=15)
+    rows = [ds15.return_matrix[t % ds15.n_periods] for t in range(1000)]
+    comp_bench = CompositeCostLBFTRLPortfolio(eta=1.5, cost_bps_hint=10.0)
+    comp_bench.reset(15)
+    t_s = time.perf_counter()
+    for row in rows:
+        _ = comp_bench.select_weights()
+        comp_bench.update(row)
+    elapsed = time.perf_counter() - t_s
+    assert elapsed < 0.5, f"CompositeCostLBFTRL took {elapsed:.3f}s for 1000x15 (budget < 0.5s)"
+
+
+def test_vb_ftrl_finite_diff_gradient_hessian_kkt_causality_and_runtime() -> None:
+    # 1. Exact central finite-difference verification of analytical gradient & SPD Hessian.
+    vb = VolumetricBarrierFTRLPortfolio(max_newton_iter=5, kkt_tol=1e-9)
+    vb.reset(4)
+    for row in (
+        [0.02, -0.01, 0.005, 0.015],
+        [-0.03, 0.02, -0.01, 0.004],
+        [0.01, 0.015, -0.02, 0.03],
+    ):
+        vb.update(row)
+
+    w_probe = [0.35, 0.25, 0.22, 0.18]
+    _, grad_0, hess_0 = vb._objective_grad_hess(w_probe)
+    eps = 1e-6
+    for i in range(4):
+        w_plus = list(w_probe)
+        w_plus[i] += eps
+        w_minus = list(w_probe)
+        w_minus[i] -= eps
+        obj_p, grad_p, _ = vb._objective_grad_hess(w_plus)
+        obj_m, grad_m, _ = vb._objective_grad_hess(w_minus)
+        assert (obj_p - obj_m) / (2.0 * eps) == pytest.approx(grad_0[i], abs=1e-8)
+        for j in range(4):
+            assert (grad_p[j] - grad_m[j]) / (2.0 * eps) == pytest.approx(hess_0[i][j], abs=1e-7)
+
+    # KKT simplex stationarity at the returned iterate.
+    _, grad_opt, _ = vb._objective_grad_hess(vb.select_weights())
+    assert max(grad_opt) - min(grad_opt) < 1e-7
+
+    # 2. Strict interiority, non-degenerate adaptation, and strict causality on stress dataset.
+    ds = generate_regime_stress_dataset(seed=42, n_assets=8)
+    vb_strat = VolumetricBarrierFTRLPortfolio()
+    res = run_portfolio_backtest(vb_strat, ds, cost_bps=10.0)
+    assert all(abs(sum(row) - 1.0) < 1e-12 for row in res.weights_history)
+    assert all(min(row) > 1e-6 for row in res.weights_history)
+    assert max(abs(wi - 1.0 / 8.0) for wi in res.weights_history[-1]) > 0.01
+
+    t0 = 120
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_pert = run_portfolio_backtest(
+        vb_strat, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
+    # 3. Runtime budget on 1000 x 15 (pure Python O(d^3) per step, independent of T).
+    ds15 = generate_regime_stress_dataset(seed=42, n_assets=15)
+    rows15 = [ds15.return_matrix[t % ds15.n_periods] for t in range(1000)]
+    vb_bench = VolumetricBarrierFTRLPortfolio()
+    vb_bench.reset(15)
+    t_s = time.perf_counter()
+    for ret_row in rows15:
+        _ = vb_bench.select_weights()
+        vb_bench.update(ret_row)
+    elapsed = time.perf_counter() - t_s
+    assert elapsed < 2.0, f"VB-FTRL took {elapsed:.3f}s for 1000x15 (budget < 2.0s)"
+
 
 
 
