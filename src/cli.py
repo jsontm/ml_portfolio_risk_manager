@@ -37,7 +37,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--suite",
         choices=["all", "legacy"],
         default="all",
-        help="Strategy suite to run: 'all' (25 v3 strategies) or 'legacy' (13 v1 strategies).",
+        help="Strategy suite to run: 'all' (27 v4 strategies) or 'legacy' (13 v1 strategies).",
     )
     parser.add_argument(
         "--cost-bps",

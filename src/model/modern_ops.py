@@ -329,6 +329,8 @@ class CompositeCostLBFTRLPortfolio:
         adaptive_lr: bool = True,
         scale_eta_by_dim: bool = True,
         optimism: Literal["multiplicative", "prev_grad", "none"] = "multiplicative",
+        discount_gamma: float = 1.0,
+        ref_horizon: float = 252.0,
         name: str = "composite_lb_ftrl",
     ) -> None:
         if not math.isfinite(eta) or eta <= 0.0:
@@ -345,6 +347,12 @@ class CompositeCostLBFTRLPortfolio:
             raise ValueError(
                 f"optimism must be 'multiplicative', 'prev_grad', or 'none', got {optimism!r}."
             )
+        if not math.isfinite(discount_gamma) or not (0.0 < discount_gamma <= 1.0):
+            raise ValueError(
+                f"discount_gamma must be finite and in (0, 1], got {discount_gamma!r}."
+            )
+        if not math.isfinite(ref_horizon) or ref_horizon <= 0.0:
+            raise ValueError(f"ref_horizon must be finite and > 0, got {ref_horizon!r}.")
 
         self.eta: float = float(eta)
         self.turnover_penalty: float | None = (
@@ -354,6 +362,8 @@ class CompositeCostLBFTRLPortfolio:
         self.adaptive_lr: bool = adaptive_lr
         self.scale_eta_by_dim: bool = scale_eta_by_dim
         self.optimism: Literal["multiplicative", "prev_grad", "none"] = optimism
+        self.discount_gamma: float = float(discount_gamma)
+        self.ref_horizon: float = float(ref_horizon)
         self._name = name
 
         self._n_assets: int = 0
@@ -361,6 +371,7 @@ class CompositeCostLBFTRLPortfolio:
         self._last_grad: list[float] = []
         self._last_mult_grad: list[float] = []
         self._cum_local_var: float = 0.0
+        self._eff_horizon: float = 0.0
         self._weights: list[float] = []
         self._drifted_weights: list[float] | None = None
         self._step: int = 0
@@ -373,10 +384,17 @@ class CompositeCostLBFTRLPortfolio:
     def effective_penalty(self) -> float:
         """Active L1 composite penalty used in the primal simplex step."""
         if self.turnover_penalty is not None:
-            return self.turnover_penalty
-        if self.cost_bps_hint <= 0.0:
-            return 0.0
-        return 0.03 + 20.0 * (self.cost_bps_hint / 10_000.0)
+            base_pen = self.turnover_penalty
+        elif self.cost_bps_hint <= 0.0:
+            base_pen = 0.0
+        else:
+            base_pen = 0.03 + 20.0 * (self.cost_bps_hint / 10_000.0)
+
+        if self.discount_gamma >= 1.0 or base_pen <= 0.0:
+            return base_pen
+
+        eff_n = max(1.0, self._eff_horizon)
+        return base_pen * min(1.0, eff_n / self.ref_horizon)
 
     def reset(self, n_assets: int) -> None:
         if n_assets < 1:
@@ -386,6 +404,7 @@ class CompositeCostLBFTRLPortfolio:
         self._last_grad = [-1.0] * n_assets
         self._last_mult_grad = [-1.0 / float(n_assets)] * n_assets
         self._cum_local_var = 0.0
+        self._eff_horizon = 0.0
         self._weights = [1.0 / float(n_assets)] * n_assets
         self._drifted_weights = None
         self._step = 0
@@ -425,15 +444,26 @@ class CompositeCostLBFTRLPortfolio:
                 (w_i * (g_i + 1.0)) ** 2 for w_i, g_i in zip(self._weights, grad, strict=True)
             )
 
-        self._cum_local_var += local_var
-        for idx, g_i in enumerate(grad):
-            self._cum_grad[idx] += g_i
+        gamma = self.discount_gamma
+        if gamma < 1.0:
+            self._cum_local_var = gamma * self._cum_local_var + local_var
+            self._eff_horizon = gamma * self._eff_horizon + 1.0
+            for idx, g_i in enumerate(grad):
+                self._cum_grad[idx] = gamma * self._cum_grad[idx] + g_i
+        else:
+            self._cum_local_var += local_var
+            self._eff_horizon += 1.0
+            for idx, g_i in enumerate(grad):
+                self._cum_grad[idx] += g_i
 
         self._last_grad = grad
         self._last_mult_grad = mult_grad
         self._step += 1
 
         base_eta = self.eta * float(self._n_assets) if self.scale_eta_by_dim else self.eta
+        if gamma < 1.0:
+            steady_h = 1.0 / (1.0 - gamma)
+            base_eta *= math.sqrt(self.ref_horizon / min(self.ref_horizon, steady_h))
         eta_t = (
             base_eta / math.sqrt(1.0 + self._cum_local_var) if self.adaptive_lr else base_eta
         )
@@ -1379,6 +1409,7 @@ class AdaHedgeMetaPortfolio:
         cost_bps_hint: float = 0.0,
         cash_daily_return: float = 0.0,
         share_alpha: float = 0.0,
+        delta_decay: float = 1.0,
         name: str = "adahedge_meta",
     ) -> None:
         expert_tuple = tuple(experts)
@@ -1392,12 +1423,15 @@ class AdaHedgeMetaPortfolio:
             raise ValueError(f"cash_daily_return must be finite, got {cash_daily_return!r}.")
         if not math.isfinite(share_alpha) or not (0.0 <= share_alpha < 1.0):
             raise ValueError(f"share_alpha must be finite and in [0, 1), got {share_alpha!r}.")
+        if not math.isfinite(delta_decay) or not (0.0 < delta_decay <= 1.0):
+            raise ValueError(f"delta_decay must be finite and in (0, 1], got {delta_decay!r}.")
 
         self.experts: tuple[PortfolioStrategy, ...] = expert_tuple
         self.cost_bps_hint: float = float(cost_bps_hint)
         self.cash_daily_return: float = float(cash_daily_return)
         self._active_cash_daily_return: float = float(cash_daily_return)
         self.share_alpha: float = float(share_alpha)
+        self.delta_decay: float = float(delta_decay)
         self._name = name
 
         self._n_assets: int = 0
@@ -1551,7 +1585,11 @@ class AdaHedgeMetaPortfolio:
             mix_loss = min_loss - math.log(max(1e-300, mix_sum)) / eta_t
             posterior = [u / mix_sum for u in unnorm] if mix_sum > 0.0 else [1.0 / float(k)] * k
 
-        self._delta += max(0.0, hedge_loss - mix_loss)
+        gap = max(0.0, hedge_loss - mix_loss)
+        if self.delta_decay < 1.0:
+            self._delta = self.delta_decay * self._delta + gap
+        else:
+            self._delta += gap
         for k_idx, l_k in enumerate(losses):
             self._cum_losses[k_idx] += l_k
 
@@ -1561,3 +1599,136 @@ class AdaHedgeMetaPortfolio:
             self._expert_weights = [one_minus * p + floor_share for p in posterior]
         else:
             self._expert_weights, _ = self._compute_expert_weights()
+
+
+class MultiScaleDiscountedLBFTRLPortfolio(AdaHedgeMetaPortfolio):
+    """Multi-scale horizon-normalized discounted Composite-Cost LB-FTRL meta-allocator.
+
+    Combines a bank of exponentially discounted :class:`CompositeCostLBFTRLPortfolio`
+    experts spanning distinct calendar regime half-lives (default: 63d, 189d, 504d,
+    and undiscounted ``None``). Supports two aggregation modes:
+
+      - ``"bayes"`` (default): exact 1-exp-concave Fixed-Share Universal Portfolio
+        (Bayesian wealth compounding ``p_{t,k} proportional to q_{t,k} * (1 + r_{t,k}^{net})``
+        mixed with ``share_alpha / M``), achieving ``O(S log(MT))`` dynamic regret on
+        1-exp-concave portfolio log-loss with near-zero meta-rebalancing whipsaw.
+      - ``"adahedge"``: Fixed-Share Scale-Free :class:`AdaHedgeMetaPortfolio` with
+        optional ``delta_decay`` mixability-gap tracking.
+    """
+
+    def __init__(
+        self,
+        *,
+        half_lives: Sequence[float | None] = (63.0, 189.0, 504.0, None),
+        eta: float = 1.5,
+        cost_bps_hint: float = 10.0,
+        ref_horizon: float = 252.0,
+        share_alpha: float = 0.002,
+        delta_decay: float = 0.995,
+        aggregation: Literal["bayes", "adahedge"] = "bayes",
+        optimism: Literal["multiplicative", "prev_grad", "none"] = "multiplicative",
+        name: str = "dynamic_lb_ftrl",
+    ) -> None:
+        if aggregation not in {"bayes", "adahedge"}:
+            raise ValueError(
+                f"aggregation must be 'bayes' or 'adahedge', got {aggregation!r}."
+            )
+        hl_tuple = tuple(half_lives)
+        if len(hl_tuple) < 2:
+            raise ValueError(
+                f"MultiScaleDiscountedLBFTRLPortfolio requires >= 2 half_lives, got {hl_tuple!r}."
+            )
+        experts: list[PortfolioStrategy] = []
+        gammas: list[float] = []
+        for hl in hl_tuple:
+            if hl is None:
+                gamma = 1.0
+                label = "inf"
+            else:
+                hl_val = float(hl)
+                if not math.isfinite(hl_val) or hl_val <= 0.0:
+                    raise ValueError(f"half_lives entries must be None or > 0, got {hl!r}.")
+                gamma = 0.5 ** (1.0 / hl_val)
+                label = f"{hl_val:g}d"
+            gammas.append(gamma)
+            experts.append(
+                CompositeCostLBFTRLPortfolio(
+                    eta=eta,
+                    cost_bps_hint=cost_bps_hint,
+                    optimism=optimism,
+                    discount_gamma=gamma,
+                    ref_horizon=ref_horizon,
+                    name=f"{name}_hl_{label}",
+                )
+            )
+        self.half_lives: tuple[float | None, ...] = hl_tuple
+        self.discount_gammas: tuple[float, ...] = tuple(gammas)
+        self.aggregation: Literal["bayes", "adahedge"] = aggregation
+        super().__init__(
+            experts,
+            cost_bps_hint=cost_bps_hint,
+            share_alpha=share_alpha,
+            delta_decay=delta_decay,
+            name=name,
+        )
+
+    def _compute_expert_weights(self) -> tuple[list[float], float | None]:
+        if self.aggregation == "bayes":
+            return list(self._expert_weights), 1.0
+        return super()._compute_expert_weights()
+
+    def update(self, asset_returns: Sequence[float]) -> None:
+        if self.aggregation == "adahedge":
+            super().update(asset_returns)
+            return
+
+        rets = _validate_asset_returns(asset_returns, self._n_assets)
+        q_weights = list(self._expert_weights)
+        cost_rate = self.cost_bps_hint / 10_000.0
+        cash_ret = self._active_cash_daily_return
+        k = len(self.experts)
+        unnorm_post: list[float] = []
+
+        for k_idx, (expert, alloc) in enumerate(
+            zip(self.experts, self._last_child_allocs, strict=True)
+        ):
+            cash_w = max(0.0, 1.0 - sum(alloc))
+            gross_ret = (
+                sum(map(operator.mul, alloc, rets)) + cash_w * cash_ret
+            )
+            prev_drift = self._child_drifted[k_idx]
+            if prev_drift is None:
+                turnover = 0.0
+            else:
+                asset_diff = sum(
+                    abs(w - dw) for w, dw in zip(alloc, prev_drift, strict=True)
+                )
+                turnover = 0.5 * (asset_diff + abs(cash_w - self._child_drifted_cash[k_idx]))
+            net_ret = (1.0 + gross_ret) * (1.0 - turnover * cost_rate) - 1.0
+            wealth_rel = max(_MIN_PRICE_RELATIVE, 1.0 + net_ret)
+            unnorm_post.append(q_weights[k_idx] * wealth_rel)
+            self._cum_losses[k_idx] += -math.log(wealth_rel)
+
+            denom = 1.0 + gross_ret
+            if denom > _MIN_PRICE_RELATIVE:
+                self._child_drifted[k_idx] = [
+                    w * (1.0 + r) / denom for w, r in zip(alloc, rets, strict=True)
+                ]
+                self._child_drifted_cash[k_idx] = (
+                    cash_w * (1.0 + cash_ret) / denom
+                )
+            else:
+                self._child_drifted[k_idx] = [0.0] * self._n_assets
+                self._child_drifted_cash[k_idx] = 1.0
+
+            expert.update(rets)
+
+        total_post = sum(unnorm_post)
+        posterior = (
+            [u / total_post for u in unnorm_post]
+            if total_post > 0.0
+            else [1.0 / float(k)] * k
+        )
+        one_minus = 1.0 - self.share_alpha
+        floor_share = self.share_alpha / float(k)
+        self._expert_weights = [one_minus * p + floor_share for p in posterior]
