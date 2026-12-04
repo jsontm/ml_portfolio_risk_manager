@@ -15,6 +15,7 @@ from src.model.modern_ops import (
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
     LogBarrierONSPortfolio,
+    MultiScaleDiscountedLBFTRLPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
     VolumetricBarrierFTRLPortfolio,
@@ -33,6 +34,7 @@ from src.model.portfolio_oco import (
     RiskManagedPortfolio,
     SimplexFTRLPortfolio,
 )
+from src.model.risk_parity import OnlineERCPortfolio
 from src.reporting.metrics import (
     BacktestResult,
     CostModel,
@@ -187,7 +189,8 @@ def build_default_strategies(
     """Build the canonical portfolio strategy suite with output CSV filename keys.
 
     ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
-    the 12 modern v2/v3 OPS, bandit, overlay, and meta-allocator strategies (25 total).
+    the 14 modern v2/v3/v4 OPS, risk-parity, bandit, overlay, and meta-allocator
+    strategies (27 total).
     """
     if suite not in {"all", "legacy"}:
         raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
@@ -330,6 +333,19 @@ def build_default_strategies(
             ),
         ),
         (
+            "dynamic_lb_ftrl",
+            MultiScaleDiscountedLBFTRLPortfolio(
+                half_lives=(63.0, 189.0, 504.0, None),
+                eta=1.5,
+                cost_bps_hint=cost_bps,
+                ref_horizon=252.0,
+                share_alpha=0.002,
+                aggregation="bayes",
+                optimism="multiplicative",
+                name="dynamic_lb_ftrl",
+            ),
+        ),
+        (
             "soft_bayes",
             SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="soft_bayes"),
         ),
@@ -362,6 +378,15 @@ def build_default_strategies(
                 barrier_mu=1.0,
                 scale_barrier_by_dim=True,
                 name="vb_ftrl",
+            ),
+        ),
+        (
+            "online_erc",
+            OnlineERCPortfolio(
+                ewma_decay=0.5 ** (1.0 / 63.0),
+                shrinkage=0.25,
+                rebalance_every=10,
+                name="online_erc",
             ),
         ),
         (

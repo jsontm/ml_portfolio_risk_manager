@@ -4,7 +4,7 @@
   const MANIFEST_URL = "./data/manifest.json";
   const DATA_DIR = "./data";
 
-  // Accessible, theme-aware strategy palettes across all 25 strategies
+  // Accessible, theme-aware strategy palettes across all 27 strategies
   const PALETTE_DARK = {
     equal_weight: "#e2e8f0",
     ftl_best_asset: "#f59e0b",
@@ -14,13 +14,15 @@
     exponentiated_gradient: "#60a5fa",
     log_barrier_ftrl: "#f97316",
     composite_lb_ftrl: "#fb7185",
+    dynamic_lb_ftrl: "#f472b6",
     soft_bayes: "#93c5fd",
     damped_ons: "#fb923c",
     lb_ons: "#fdba74",
     vb_ftrl: "#818cf8",
+    online_erc: "#34d399",
     adahedge_meta: "#e879f9",
     fixed_share_adahedge: "#c084fc",
-    ftrl_opg: "#f472b6",
+    ftrl_opg: "#ec4899",
     turnover_reg_ftrl_opg: "#f43f5e",
     ftrl_rda: "#fda4af",
     ftrl_xiao_rda: "#a3e635",
@@ -42,13 +44,15 @@
     exponentiated_gradient: "#2563eb",
     log_barrier_ftrl: "#ea580c",
     composite_lb_ftrl: "#be123c",
+    dynamic_lb_ftrl: "#db2777",
     soft_bayes: "#3b82f6",
     damped_ons: "#c2410c",
     lb_ons: "#9a3412",
     vb_ftrl: "#4f46e5",
+    online_erc: "#059669",
     adahedge_meta: "#a21caf",
     fixed_share_adahedge: "#7e22ce",
-    ftrl_opg: "#be185d",
+    ftrl_opg: "#9d174d",
     turnover_reg_ftrl_opg: "#e11d48",
     ftrl_rda: "#9f1239",
     ftrl_xiao_rda: "#4d7c0f",

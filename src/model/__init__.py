@@ -8,6 +8,7 @@ from src.model.modern_ops import (
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
     LogBarrierONSPortfolio,
+    MultiScaleDiscountedLBFTRLPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
     VolumetricBarrierFTRLPortfolio,
@@ -32,6 +33,11 @@ from src.model.portfolio_oco import (
     project_capped_simplex,
     project_simplex,
 )
+from src.model.risk_parity import (
+    InverseVolatilityPortfolio,
+    OnlineERCPortfolio,
+    solve_spinu_erc,
+)
 
 __all__ = [
     "AdaHedgeMetaPortfolio",
@@ -45,8 +51,11 @@ __all__ = [
     "FTRLPredictorPortfolio",
     "FollowTheLeaderPortfolio",
     "FollowTheRegularizedLeader",
+    "InverseVolatilityPortfolio",
     "LogBarrierFTRLPortfolio",
     "LogBarrierONSPortfolio",
+    "MultiScaleDiscountedLBFTRLPortfolio",
+    "OnlineERCPortfolio",
     "OnlineFeatureExtractor",
     "PortfolioStrategy",
     "RiskManagedPortfolio",
@@ -61,4 +70,5 @@ __all__ = [
     "project_l1_euclidean_no_trade",
     "project_l1_kl_no_trade",
     "project_simplex",
+    "solve_spinu_erc",
 ]
