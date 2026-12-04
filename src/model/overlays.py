@@ -345,9 +345,12 @@ class AdaptiveConformalRiskPortfolio:
          scores ``u_s = loss_s / sigma_s``.
       3. Track a pool of candidate ACI step sizes ``gammas`` aggregated via fixed-share
          exponential weights on pinball loss (DtACI) to adapt dynamically across regime shifts.
-      4. Predict next-day unit-exposure tail quantile ``q_hat_t = sigma_t * Q_{1-alpha_t}(W)``
-         (enforcing ``alpha_t <= 1/(|W|+1) => min_exposure``) and smoothly scale exposure
-         ``e_t = clip(var_budget / q_hat_t, min_exposure, 1.0)`` with an optional deadband.
+      4. Predict next-day unit-exposure tail VaR ``q_hat_t = sigma_t * Q_{1-alpha_t}(W)``
+         (and when ``risk_measure="cvar"``, coherent Conformal Expected Shortfall
+         ``sigma_t * mean{u in W : u >= Q_{1-alpha_t}(W)}``; enforcing
+         ``alpha_t <= 1/(|W|+1) => min_exposure``) and scale exposure
+         ``e_t = clip(var_budget / risk_hat_t, min_exposure, 1.0)`` with optional asymmetric
+         ``reentry_smoothing`` (immediate deleveraging, smooth re-entry) and deadband.
     """
 
     def __init__(
@@ -356,6 +359,8 @@ class AdaptiveConformalRiskPortfolio:
         *,
         target_alpha: float = 0.05,
         var_budget: float = 0.018,
+        risk_measure: Literal["var", "cvar"] = "var",
+        reentry_smoothing: float | None = None,
         max_weight: float | None = 0.35,
         ewma_decay: float = 0.94,
         cal_window: int = 120,
@@ -373,6 +378,14 @@ class AdaptiveConformalRiskPortfolio:
             raise ValueError(f"target_alpha must be in (0, 0.5), got {target_alpha!r}.")
         if not math.isfinite(var_budget) or var_budget <= 0.0:
             raise ValueError(f"var_budget must be finite and > 0, got {var_budget!r}.")
+        if risk_measure not in {"var", "cvar"}:
+            raise ValueError(f"risk_measure must be 'var' or 'cvar', got {risk_measure!r}.")
+        if reentry_smoothing is not None and (
+            not math.isfinite(reentry_smoothing) or not (0.0 < reentry_smoothing <= 1.0)
+        ):
+            raise ValueError(
+                f"reentry_smoothing must be None or in (0, 1], got {reentry_smoothing!r}."
+            )
         if max_weight is not None and (
             not math.isfinite(max_weight) or not (0.0 < max_weight <= 1.0)
         ):
@@ -412,6 +425,10 @@ class AdaptiveConformalRiskPortfolio:
         self.inner: PortfolioStrategy = inner
         self.target_alpha: float = float(target_alpha)
         self.var_budget: float = float(var_budget)
+        self.risk_measure: Literal["var", "cvar"] = risk_measure
+        self.reentry_smoothing: float | None = (
+            float(reentry_smoothing) if reentry_smoothing is not None else None
+        )
         self.max_weight: float | None = max_weight
         self.ewma_decay: float = float(ewma_decay)
         self.cal_window: int = cal_window
@@ -432,8 +449,10 @@ class AdaptiveConformalRiskPortfolio:
         self._expert_alphas: list[float] = []
         self._expert_weights: list[float] = []
         self._last_risky_weights: list[float] = []
+        self._prev_exposure: float = 1.0
         self._last_exposure: float = 1.0
         self._last_predicted_var: float | None = None
+        self._last_predicted_risk: float | None = None
         self._n_scored: int = 0
         self._n_exceedances: int = 0
 
@@ -460,6 +479,11 @@ class AdaptiveConformalRiskPortfolio:
         return self._last_predicted_var
 
     @property
+    def predicted_risk(self) -> float | None:
+        """Active risk estimate used for exposure sizing (VaR or Conformal CVaR)."""
+        return self._last_predicted_risk
+
+    @property
     def last_exposure(self) -> float:
         return self._last_exposure
 
@@ -468,19 +492,25 @@ class AdaptiveConformalRiskPortfolio:
             return None
         return max(1e-4, math.sqrt(max(0.0, self._ewma_var)))
 
-    def _predict_var_quantile(self, alpha: float) -> float | None:
+    def _predict_var_and_risk(self, alpha: float) -> tuple[float | None, float | None]:
         sigma = self._current_sigma()
         w_len = len(self._scores)
         if sigma is None or w_len < self.min_cal_observations:
-            return None
+            return None, None
         if alpha <= 1.0 / float(w_len + 1):
-            return math.inf
+            return math.inf, math.inf
         if alpha >= 1.0:
-            return 0.0
+            return 0.0, 0.0
         sorted_scores = sorted(self._scores)
         rank = math.ceil(float(w_len + 1) * (1.0 - alpha))
         idx = min(w_len - 1, max(0, rank - 1))
-        return sigma * sorted_scores[idx]
+        pred_var = sigma * sorted_scores[idx]
+        if self.risk_measure == "cvar":
+            tail = sorted_scores[idx:]
+            pred_risk = sigma * (sum(tail) / float(len(tail)))
+        else:
+            pred_risk = pred_var
+        return pred_var, pred_risk
 
     @staticmethod
     def _pinball_loss(target_alpha: float, diff: float) -> float:
@@ -500,8 +530,10 @@ class AdaptiveConformalRiskPortfolio:
         self._expert_alphas = [self.target_alpha] * m
         self._expert_weights = [1.0 / float(m)] * m
         self._last_risky_weights = [0.0] * n_assets
+        self._prev_exposure = 1.0
         self._last_exposure = 1.0
         self._last_predicted_var = None
+        self._last_predicted_risk = None
         self._n_scored = 0
         self._n_exceedances = 0
 
@@ -514,6 +546,7 @@ class AdaptiveConformalRiskPortfolio:
         if total_raw <= 0.0:
             self._last_risky_weights = [0.0] * self._n_assets
             self._last_predicted_var = None
+            self._last_predicted_risk = None
             return [0.0] * self._n_assets
 
         risky_w = list(raw)
@@ -522,24 +555,30 @@ class AdaptiveConformalRiskPortfolio:
             risky_w = project_capped_simplex(risky_w, cap=self.max_weight, total=target_total)
         self._last_risky_weights = list(risky_w)
 
-        pred_var = self._predict_var_quantile(self.current_alpha)
+        pred_var, pred_risk = self._predict_var_and_risk(self.current_alpha)
         self._last_predicted_var = pred_var
+        self._last_predicted_risk = pred_risk
 
-        if pred_var is None:
+        if pred_risk is None:
             raw_exposure = 1.0
-        elif math.isinf(pred_var):
+        elif math.isinf(pred_risk):
             raw_exposure = self.min_exposure
-        elif pred_var <= 1e-12:
+        elif pred_risk <= 1e-12:
             raw_exposure = 1.0
         else:
-            raw_exposure = max(self.min_exposure, min(1.0, self.var_budget / pred_var))
+            raw_exposure = max(self.min_exposure, min(1.0, self.var_budget / pred_risk))
 
+        prev_exp = self._prev_exposure
         if (
             self.exposure_deadband > 0.0
             and self.min_exposure < raw_exposure < 1.0
-            and abs(raw_exposure - self._last_exposure) < self.exposure_deadband
+            and abs(raw_exposure - prev_exp) < self.exposure_deadband
         ):
-            exposure = self._last_exposure
+            exposure = prev_exp
+        elif self.reentry_smoothing is not None and raw_exposure > prev_exp:
+            # Asymmetric hysteresis: deleverage immediately, ramp back up smoothly.
+            smoothed = prev_exp + self.reentry_smoothing * (raw_exposure - prev_exp)
+            exposure = raw_exposure if abs(raw_exposure - smoothed) < 1e-4 else smoothed
         else:
             exposure = raw_exposure
 
@@ -548,6 +587,7 @@ class AdaptiveConformalRiskPortfolio:
 
     def update(self, asset_returns: Sequence[float]) -> None:
         rets = _validate_asset_returns(asset_returns, self._n_assets)
+        self._prev_exposure = self._last_exposure
         risky_w = self._last_risky_weights
         risky_cash = max(0.0, 1.0 - sum(risky_w))
         unscaled_ret = (

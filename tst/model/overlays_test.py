@@ -330,3 +330,107 @@ def test_aci_dtaci_coverage_convergence_crash_protection_and_causality() -> None
     res_pert = run_portfolio_backtest(aci, ds_pert, cost_bps=10.0)
     assert res_aci.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
 
+
+def test_aci_cvar_and_asymmetric_reentry_smoothing() -> None:
+    """Verify Conformal CVaR >= VaR, zero-feedback alpha parity, and asymmetric smoothing."""
+    import random
+
+    aci_var = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.020,
+        risk_measure="var",
+        max_weight=None,
+        cal_window=60,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_cvar = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.020,
+        risk_measure="cvar",
+        reentry_smoothing=0.35,
+        max_weight=None,
+        cal_window=60,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_var.reset(2)
+    aci_cvar.reset(2)
+
+    rng = random.Random(29)
+    strictly_greater_seen = False
+    for day in range(70):
+        w_v = aci_var.select_weights()
+        w_c = aci_cvar.select_weights()
+        # Idempotency check: calling select_weights() twice before update() must be identical.
+        assert aci_cvar.select_weights() == w_c
+        assert sum(w_v) <= 1.0 + 1e-12
+        assert sum(w_c) <= 1.0 + 1e-12
+
+        if aci_cvar.predicted_var is not None and aci_cvar.predicted_risk is not None:
+            # Zero closed-loop feedback: alpha and predicted VaR match bit-for-bit.
+            assert aci_cvar.current_alpha == pytest.approx(aci_var.current_alpha, abs=1e-15)
+            assert aci_cvar.predicted_var == pytest.approx(aci_var.predicted_var, abs=1e-15)
+            if not math.isinf(aci_cvar.predicted_var):
+                assert aci_cvar.predicted_risk >= aci_cvar.predicted_var - 1e-15
+                if aci_cvar.predicted_risk > aci_cvar.predicted_var + 1e-6:
+                    strictly_greater_seen = True
+
+        # Inject fat-tailed shocks on days 30-31, then calm positive returns from day 40+.
+        if day in (30, 31):
+            r = -0.075
+        elif day >= 40:
+            r = 0.002
+        else:
+            r = rng.gauss(0.0, 0.01)
+        aci_var.update([r, r])
+        aci_cvar.update([r, r])
+
+    assert strictly_greater_seen, "Expected CVaR strictly > VaR once fat-tail shocks enter window"
+
+    # Asymmetric smoothing: immediate downward deleveraging on shock, gradual upward ramp in calm.
+    aci_fast = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.015,
+        risk_measure="cvar",
+        reentry_smoothing=None,
+        max_weight=None,
+        cal_window=40,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_smooth = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.015,
+        risk_measure="cvar",
+        reentry_smoothing=0.25,
+        max_weight=None,
+        cal_window=40,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    ds = generate_regime_stress_dataset(seed=42, n_assets=6)
+    res_fast = run_portfolio_backtest(aci_fast, ds, cost_bps=10.0)
+    res_smooth = run_portfolio_backtest(aci_smooth, ds, cost_bps=10.0)
+    # Smooth re-entry should strictly cut total turnover across regime transitions.
+    assert sum(res_smooth.turnovers) < sum(res_fast.turnovers)
+
+    # Strict causality check for CVaR + smoothing.
+    t0 = 150
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_pert = run_portfolio_backtest(
+        aci_smooth, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res_smooth.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
+
