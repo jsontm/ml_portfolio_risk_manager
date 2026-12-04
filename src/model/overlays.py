@@ -35,7 +35,8 @@ def project_l1_euclidean_no_trade(
 ) -> list[float]:
     """Solve ``argmin_{w >= 0, sum(w) = total} 0.5*||w - target||_2^2 + penalty*||w - anchor||_1``.
 
-    Exact KKT solution via 1D bisection in ``O(d log(1/eps))``:
+    Exact piecewise-linear breakpoint sweep in ``O(d log d)`` with an ``O(d)`` zero-trade
+    fast path when ``anchor`` already satisfies the KKT no-trade band:
         ``w_i(nu) = max(0, anchor_i + soft_threshold(target_i - nu - anchor_i, penalty))``.
     """
     n = len(target)
@@ -51,35 +52,64 @@ def project_l1_euclidean_no_trade(
     u = [float(x) for x in target]
     d = [max(0.0, float(x)) for x in anchor]
 
-    def _eval(nu: float) -> list[float]:
-        return [
-            max(0.0, di + _soft_threshold(ui - nu - di, penalty))
-            for ui, di in zip(u, d, strict=True)
-        ]
+    # O(d) zero-trade fast path: w = d is optimal iff there exists nu satisfying all KKT bounds.
+    d_sum = sum(d)
+    if abs(d_sum - total) <= 1e-14 * max(1.0, total):
+        nu_min = max(ui - di - penalty for ui, di in zip(u, d, strict=True))
+        pos_upper = [ui - di + penalty for ui, di in zip(u, d, strict=True) if di > 0.0]
+        if pos_upper and nu_min <= min(pos_upper) + 1e-15:
+            if d_sum > 0.0 and abs(d_sum - total) > 0.0:
+                scale = total / d_sum
+                return [di * scale for di in d]
+            return d
 
-    nu_lo = min(ui - di for ui, di in zip(u, d, strict=True)) - penalty - total - 1.0
-    nu_hi = max(u) + penalty + 1.0
+    # Exact O(d log d) breakpoint sweep of S(nu) = sum_i w_i(nu) as nu decreases from +inf.
+    # For d_i > 0 and penalty > 0:
+    #   nu >= u_i + p:                    w_i = 0             (slope 0 w.r.t. -nu)
+    #   u_i - d_i + p <= nu < u_i + p:    w_i = u_i + p - nu  (slope +1)
+    #   u_i - d_i - p <= nu < u_i - d_i + p: w_i = d_i        (slope 0)
+    #   nu < u_i - d_i - p:               w_i = u_i - p - nu  (slope +1)
+    # For d_i == 0 (or penalty == 0): single slope +1 activation breakpoint.
+    events: list[tuple[float, int]] = []
+    if penalty == 0.0:
+        for ui in u:
+            events.append((ui, 1))
+    else:
+        for ui, di in zip(u, d, strict=True):
+            if di > 0.0:
+                events.append((ui + penalty, 1))
+                events.append((ui - di + penalty, -1))
+                events.append((ui - di - penalty, 1))
+            else:
+                events.append((ui - penalty, 1))
 
-    # Expand brackets defensively if needed.
-    while sum(_eval(nu_lo)) < total:
-        nu_lo -= max(1.0, abs(nu_lo))
-    while sum(_eval(nu_hi)) > total:
-        nu_hi += max(1.0, abs(nu_hi))
+    events.sort(key=lambda item: item[0], reverse=True)
+    slope = 0
+    val = 0.0
+    prev_nu = events[0][0]
+    nu_star = prev_nu
+    found = False
+    tol = 1e-15 * max(1.0, total)
+    for nu_ev, d_slope in events:
+        if nu_ev < prev_nu:
+            next_val = val + float(slope) * (prev_nu - nu_ev)
+            if slope > 0 and next_val >= total - tol:
+                nu_star = prev_nu - max(0.0, total - val) / float(slope)
+                found = True
+                break
+            val = next_val
+            prev_nu = nu_ev
+        slope += d_slope
 
-    for _ in range(90):
-        nu_mid = 0.5 * (nu_lo + nu_hi)
-        s_mid = sum(_eval(nu_mid))
-        if abs(s_mid - total) <= 1e-14:
-            nu_lo = nu_hi = nu_mid
-            break
-        if s_mid > total:
-            nu_lo = nu_mid
-        else:
-            nu_hi = nu_mid
+    if not found:
+        nu_star = prev_nu - max(0.0, total - val) / float(max(1, slope))
 
-    weights = _eval(0.5 * (nu_lo + nu_hi))
+    weights = [
+        max(0.0, di + _soft_threshold(ui - nu_star - di, penalty))
+        for ui, di in zip(u, d, strict=True)
+    ]
     w_sum = sum(weights)
-    if w_sum > 0.0 and abs(w_sum - total) > 1e-12:
+    if w_sum > 0.0 and abs(w_sum - total) > 1e-12 * max(1.0, total):
         scale = total / w_sum
         weights = [w * scale for w in weights]
     return weights
@@ -93,7 +123,8 @@ def project_l1_kl_no_trade(
 ) -> list[float]:
     """Solve ``argmin_{w >= 0, sum(w) = total} KL(w || target) + penalty*||w - anchor||_1``.
 
-    Exact KKT solution via 1D bisection in ``O(d log(1/eps))``:
+    Exact KKT solution via safeguarded Newton-bisection (~5-7 iterations) with ``O(d)``
+    fast paths for zero penalty and interior no-trade holds:
         ``w_i(nu) = clip(anchor_i, target_i * exp(-penalty - nu), target_i * exp(penalty - nu))``
     for coordinates with ``target_i > 0`` (and ``0`` where ``target_i == 0``).
     """
@@ -109,51 +140,89 @@ def project_l1_kl_no_trade(
 
     u = [max(0.0, float(x)) for x in target]
     d = [max(0.0, float(x)) for x in anchor]
-    active = [idx for idx, ui in enumerate(u) if ui > 1e-15]
+    active = [(idx, ui, d[idx]) for idx, ui in enumerate(u) if ui > 1e-15]
     if not active:
         return [total / float(n)] * n
 
-    def _eval(nu: float) -> list[float]:
+    u_sum = sum(ui for _, ui, _ in active)
+
+    # O(d) exact closed form when penalty == 0.
+    if penalty == 0.0:
         out = [0.0] * n
-        for idx in active:
-            ui = u[idx]
-            di = d[idx]
-            lo_exp = max(-700.0, min(700.0, -penalty - nu))
-            hi_exp = max(-700.0, min(700.0, penalty - nu))
-            w_lo = ui * math.exp(lo_exp)
-            w_hi = ui * math.exp(hi_exp)
-            if di < w_lo:
-                out[idx] = w_lo
-            elif di > w_hi:
-                out[idx] = w_hi
-            else:
-                out[idx] = di
+        scale = total / u_sum
+        for idx, ui, _ in active:
+            out[idx] = ui * scale
         return out
 
-    u_sum = sum(u[idx] for idx in active)
-    ratio = math.log(max(1e-15, u_sum / total))
-    nu_lo = ratio - penalty - 2.0
-    nu_hi = ratio + penalty + 2.0
+    # O(d) zero-trade fast path when anchor strictly satisfies the multiplicative no-trade band.
+    d_active_sum = sum(di for _, _, di in active)
+    if abs(d_active_sum - total) <= 1e-14 * max(1.0, total) and all(
+        di > 0.0 for _, _, di in active
+    ):
+        log_ratios = [math.log(ui / di) for _, ui, di in active]
+        if max(log_ratios) - penalty <= min(log_ratios) + penalty + 1e-15:
+            out = [0.0] * n
+            scale = total / d_active_sum if d_active_sum > 0.0 else 1.0
+            for idx, _, di in active:
+                out[idx] = di * scale
+            return out
 
-    while sum(_eval(nu_lo)) < total and nu_lo > -650.0:
-        nu_lo -= 10.0
-    while sum(_eval(nu_hi)) > total and nu_hi < 650.0:
-        nu_hi += 10.0
+    def _eval_and_deriv(nu: float) -> tuple[float, float]:
+        s = 0.0
+        ds = 0.0
+        e_lo = math.exp(max(-700.0, min(700.0, -penalty - nu)))
+        e_hi = math.exp(max(-700.0, min(700.0, penalty - nu)))
+        for _, ui, di in active:
+            w_lo = ui * e_lo
+            w_hi = ui * e_hi
+            if di < w_lo:
+                s += w_lo
+                ds -= w_lo
+            elif di > w_hi:
+                s += w_hi
+                ds -= w_hi
+            else:
+                s += di
+        return s, ds
 
-    for _ in range(90):
-        nu_mid = 0.5 * (nu_lo + nu_hi)
-        s_mid = sum(_eval(nu_mid))
-        if abs(s_mid - total) <= 1e-14:
-            nu_lo = nu_hi = nu_mid
+    ratio = math.log(max(1e-300, u_sum / total))
+    nu_lo = max(-650.0, ratio - penalty - 2.0)
+    nu_hi = min(650.0, ratio + penalty + 2.0)
+
+    while _eval_and_deriv(nu_lo)[0] < total and nu_lo > -650.0:
+        nu_lo = max(-650.0, nu_lo - 10.0)
+    while _eval_and_deriv(nu_hi)[0] > total and nu_hi < 650.0:
+        nu_hi = min(650.0, nu_hi + 10.0)
+
+    tol = 1e-13 * max(1.0, total)
+    nu = 0.5 * (nu_lo + nu_hi)
+    for _ in range(60):
+        s, ds = _eval_and_deriv(nu)
+        err = s - total
+        if abs(err) <= tol:
             break
-        if s_mid > total:
-            nu_lo = nu_mid
+        if err > 0.0:
+            nu_lo = nu
         else:
-            nu_hi = nu_mid
+            nu_hi = nu
+        if nu_hi - nu_lo <= 1e-14 * max(1.0, abs(nu)):
+            nu = 0.5 * (nu_lo + nu_hi)
+            break
+        if ds < -1e-15:
+            cand = nu - err / ds
+            nu = cand if nu_lo < cand < nu_hi else 0.5 * (nu_lo + nu_hi)
+        else:
+            nu = 0.5 * (nu_lo + nu_hi)
 
-    weights = _eval(0.5 * (nu_lo + nu_hi))
+    e_lo = math.exp(max(-700.0, min(700.0, -penalty - nu)))
+    e_hi = math.exp(max(-700.0, min(700.0, penalty - nu)))
+    weights = [0.0] * n
+    for idx, ui, di in active:
+        w_lo = ui * e_lo
+        w_hi = ui * e_hi
+        weights[idx] = w_lo if di < w_lo else (w_hi if di > w_hi else di)
     w_sum = sum(weights)
-    if w_sum > 0.0 and abs(w_sum - total) > 1e-12:
+    if w_sum > 0.0 and abs(w_sum - total) > 1e-12 * max(1.0, total):
         scale = total / w_sum
         weights = [w * scale for w in weights]
     return weights

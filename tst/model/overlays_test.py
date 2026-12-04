@@ -82,6 +82,89 @@ def test_l1_kl_no_trade_band_kkt_and_zero_trade() -> None:
             assert abs(math.log(wi / ui) + nu) <= lam + 1e-10
 
 
+def test_l1_projections_edge_cases_and_randomized_kkt_optimality() -> None:
+    """Verify exact KKT optimality across edge cases and 100 randomized projection instances."""
+    import random
+    import time
+
+    # Edge cases: total=0, penalty=0, all-zero anchor, partial total < 1, zero target coords.
+    assert project_l1_euclidean_no_trade([0.6, 0.4], [0.5, 0.5], penalty=0.05, total=0.0) == [
+        0.0,
+        0.0,
+    ]
+    assert project_l1_kl_no_trade([0.6, 0.4], [0.5, 0.5], penalty=0.05, total=0.0) == [0.0, 0.0]
+
+    w_l2_p0 = project_l1_euclidean_no_trade(
+        [0.8, 0.2, 0.0], [0.3, 0.4, 0.3], penalty=0.0, total=1.0
+    )
+    assert w_l2_p0 == pytest.approx([0.8, 0.2, 0.0], abs=1e-13)
+    w_kl_p0 = project_l1_kl_no_trade([0.6, 0.4, 0.0], [0.2, 0.5, 0.3], penalty=0.0, total=0.5)
+    assert w_kl_p0 == pytest.approx([0.3, 0.2, 0.0], abs=1e-13)
+
+    # All-zero anchor must still hit exact total and satisfy KKT.
+    w_l2_zero_a = project_l1_euclidean_no_trade(
+        [0.5, 0.3, 0.2], [0.0, 0.0, 0.0], penalty=0.05, total=0.6
+    )
+    assert sum(w_l2_zero_a) == pytest.approx(0.6, abs=1e-12)
+    assert all(wi >= -1e-15 for wi in w_l2_zero_a)
+
+    w_kl_zero_a = project_l1_kl_no_trade([0.5, 0.3, 0.2], [0.0, 0.0, 0.0], penalty=0.08, total=0.6)
+    assert sum(w_kl_zero_a) == pytest.approx(0.6, abs=1e-12)
+    assert w_kl_zero_a == pytest.approx([0.3, 0.18, 0.12], abs=1e-12)
+
+    # Randomized KKT optimality checks + runtime budget across 200 instances of d=15.
+    rng = random.Random(123)
+    t0 = time.perf_counter()
+    for trial in range(200):
+        d_dim = 15
+        raw_u = [0.0 if (trial % 5 == 0 and j == 0) else rng.random() + 0.02 for j in range(d_dim)]
+        u_sum = sum(raw_u)
+        target = [x / u_sum for x in raw_u]
+        raw_d = [0.0 if (trial % 4 == 0 and j == 1) else rng.random() + 0.01 for j in range(d_dim)]
+        d_sum = sum(raw_d)
+        anchor = [x / d_sum for x in raw_d]
+        total = 1.0 if trial % 3 != 0 else 0.45
+        lam_l2 = 0.015 if trial % 2 == 0 else 0.002
+        lam_kl = 0.08 if trial % 2 == 0 else 0.01
+
+        # L1-L2 KKT check
+        w_l2 = project_l1_euclidean_no_trade(target, anchor, penalty=lam_l2, total=total)
+        assert sum(w_l2) == pytest.approx(total, abs=1e-11)
+        assert all(wi >= -1e-15 for wi in w_l2)
+        nus_l2 = [
+            -(wi - ui + lam_l2) if wi > di + 1e-11 else -(wi - ui - lam_l2)
+            for wi, ui, di in zip(w_l2, target, anchor, strict=True)
+            if wi > 1e-11 and abs(wi - di) > 1e-11
+        ]
+        if nus_l2:
+            nu = sum(nus_l2) / float(len(nus_l2))
+            for val in nus_l2:
+                assert val == pytest.approx(nu, abs=1e-10)
+            for wi, ui, di in zip(w_l2, target, anchor, strict=True):
+                if wi > 1e-11 and abs(wi - di) <= 1e-11:
+                    assert abs(wi - ui + nu) <= lam_l2 + 1e-10
+
+        # L1-KL KKT check
+        w_kl = project_l1_kl_no_trade(target, anchor, penalty=lam_kl, total=total)
+        assert sum(w_kl) == pytest.approx(total, abs=1e-11)
+        assert all(wi >= -1e-15 for wi in w_kl)
+        nus_kl = [
+            -math.log(wi / ui) - lam_kl if wi > di + 1e-11 else -math.log(wi / ui) + lam_kl
+            for wi, ui, di in zip(w_kl, target, anchor, strict=True)
+            if ui > 1e-15 and wi > 1e-12 and abs(wi - di) > 1e-11
+        ]
+        if nus_kl:
+            nu = sum(nus_kl) / float(len(nus_kl))
+            for val in nus_kl:
+                assert val == pytest.approx(nu, abs=1e-9)
+            for wi, ui, di in zip(w_kl, target, anchor, strict=True):
+                if ui > 1e-15 and abs(wi - di) <= 1e-11:
+                    assert abs(math.log(wi / ui) + nu) <= lam_kl + 1e-9
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"200 L1-L2 + 200 L1-KL solves took {elapsed:.3f}s (expected < 1.0s)"
+
+
+
 def test_turnover_regularized_portfolio_cuts_predictor_churn() -> None:
     ds = generate_regime_stress_dataset(seed=7, n_assets=5)
     raw = FTRLPredictorPortfolio(
