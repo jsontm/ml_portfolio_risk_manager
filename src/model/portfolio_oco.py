@@ -564,9 +564,9 @@ class _WelfordStats:
 
 
 class OnlineFeatureExtractor:
-    """Strictly causal 7-feature extractor with online Welford z-scoring.
+    """Strictly causal 7- or 9-feature extractor with online Welford z-scoring.
 
-    Features per asset (index 0 is constant bias ``1.0``; indices 1..6 are
+    Features per asset (index 0 is constant bias ``1.0``; remaining features are
     standardized online using only observations strictly prior to prediction day ``t``):
       0. ``bias``: constant ``1.0``
       1. ``lag1_return``: previous day return ``r_{t-1, i}``
@@ -575,6 +575,11 @@ class OnlineFeatureExtractor:
       4. ``vol_long``: trailing long-window return volatility
       5. ``rel_mean_short``: asset short-window mean minus cross-sectional mean
       6. ``drawdown_long``: drawdown from trailing long-window cumulative wealth peak
+
+    When ``include_cross_sectional=True``, appends two additional strictly causal
+    cross-sectional alpha features (9 features total):
+      7. ``rel_mean_long``: asset long-window mean minus cross-sectional mean
+      8. ``inv_vol_rank``: centered cross-sectional inverse-volatility rank in ``[-1, +1]``
     """
 
     FEATURE_NAMES: tuple[str, ...] = (
@@ -587,12 +592,19 @@ class OnlineFeatureExtractor:
         "drawdown_long",
     )
 
+    EXTENDED_FEATURE_NAMES: tuple[str, ...] = (
+        *FEATURE_NAMES,
+        "rel_mean_long",
+        "inv_vol_rank",
+    )
+
     def __init__(
         self,
         short_window: int = 5,
         long_window: int = 20,
         *,
         z_clip: float = 5.0,
+        include_cross_sectional: bool = False,
     ) -> None:
         if short_window < 1:
             raise ValueError(f"short_window must be >= 1, got {short_window!r}.")
@@ -606,6 +618,7 @@ class OnlineFeatureExtractor:
         self.short_window: int = short_window
         self.long_window: int = long_window
         self.z_clip: float = float(z_clip)
+        self.include_cross_sectional: bool = include_cross_sectional
         self._n_assets: int = 0
         self._return_windows: list[deque[float]] = []
         self._wealth_windows: list[deque[float]] = []
@@ -614,8 +627,32 @@ class OnlineFeatureExtractor:
         self._cached_features: list[list[float]] = []
 
     @property
+    def feature_names(self) -> tuple[str, ...]:
+        return self.EXTENDED_FEATURE_NAMES if self.include_cross_sectional else self.FEATURE_NAMES
+
+    @property
     def n_features(self) -> int:
-        return len(self.FEATURE_NAMES)
+        return len(self.feature_names)
+
+    @staticmethod
+    def _centered_inverse_vol_ranks(vols: Sequence[float]) -> list[float]:
+        """Map trailing volatilities to tie-averaged centered ranks (+1 lowest vol, -1 highest)."""
+        n = len(vols)
+        if n <= 1:
+            return [0.0] * n
+        order = sorted(range(n), key=lambda idx: vols[idx])
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and abs(vols[order[j]] - vols[order[i]]) <= 1e-15:
+                j += 1
+            avg_pos = 0.5 * float(i + j - 1)
+            score = 1.0 - 2.0 * (avg_pos / float(n - 1))
+            for k in range(i, j):
+                ranks[order[k]] = score
+            i = j
+        return ranks
 
     def reset(self, n_assets: int) -> None:
         if n_assets < 1:
@@ -630,7 +667,7 @@ class OnlineFeatureExtractor:
         self._cached_features = [[1.0] + [0.0] * (self.n_features - 1) for _ in range(n_assets)]
 
     def extract(self) -> list[list[float]]:
-        """Return causal standardized 7-element feature vectors for every asset."""
+        """Return causal standardized feature vectors for every asset."""
         if self._n_assets < 1:
             raise ValueError("OnlineFeatureExtractor not initialized; call reset(n_assets) first.")
         return [list(vec) for vec in self._cached_features]
@@ -668,16 +705,25 @@ class OnlineFeatureExtractor:
             drawdowns.append(dd)
 
         cross_short_mean = sum(short_means) / float(self._n_assets)
+        cross_long_mean = sum(long_means) / float(self._n_assets)
+        inv_vol_ranks = (
+            self._centered_inverse_vol_ranks(long_vols) if self.include_cross_sectional else []
+        )
 
         next_features: list[list[float]] = []
         for idx in range(self._n_assets):
-            raw = (
+            base_raw: tuple[float, ...] = (
                 rets[idx],
                 short_means[idx],
                 long_means[idx],
                 long_vols[idx],
                 short_means[idx] - cross_short_mean,
                 drawdowns[idx],
+            )
+            raw = (
+                (*base_raw, long_means[idx] - cross_long_mean, inv_vol_ranks[idx])
+                if self.include_cross_sectional
+                else base_raw
             )
             asset_stats = self._stats[idx]
             z_vals: list[float] = [1.0]
@@ -707,6 +753,7 @@ class FTRLPredictorPortfolio:
         use_features: bool = True,
         short_window: int = 5,
         long_window: int = 20,
+        include_cross_sectional: bool = False,
         name: str | None = None,
     ) -> None:
         if allocation not in {"softmax", "top_1"}:
@@ -726,12 +773,14 @@ class FTRLPredictorPortfolio:
         self.use_features: bool = use_features
         self.short_window: int = short_window
         self.long_window: int = long_window
+        self.include_cross_sectional: bool = include_cross_sectional
         self._name = name or f"ftrl_predictor_{reg_func.lower()}_{loss.lower()}"
 
         self._n_assets: int = 0
         self._extractor: OnlineFeatureExtractor = OnlineFeatureExtractor(
             short_window=short_window,
             long_window=long_window,
+            include_cross_sectional=include_cross_sectional,
         )
         self._models: list[FollowTheRegularizedLeader] = []
         self._last_features: list[list[float]] | None = None

@@ -82,6 +82,89 @@ def test_l1_kl_no_trade_band_kkt_and_zero_trade() -> None:
             assert abs(math.log(wi / ui) + nu) <= lam + 1e-10
 
 
+def test_l1_projections_edge_cases_and_randomized_kkt_optimality() -> None:
+    """Verify exact KKT optimality across edge cases and 100 randomized projection instances."""
+    import random
+    import time
+
+    # Edge cases: total=0, penalty=0, all-zero anchor, partial total < 1, zero target coords.
+    assert project_l1_euclidean_no_trade([0.6, 0.4], [0.5, 0.5], penalty=0.05, total=0.0) == [
+        0.0,
+        0.0,
+    ]
+    assert project_l1_kl_no_trade([0.6, 0.4], [0.5, 0.5], penalty=0.05, total=0.0) == [0.0, 0.0]
+
+    w_l2_p0 = project_l1_euclidean_no_trade(
+        [0.8, 0.2, 0.0], [0.3, 0.4, 0.3], penalty=0.0, total=1.0
+    )
+    assert w_l2_p0 == pytest.approx([0.8, 0.2, 0.0], abs=1e-13)
+    w_kl_p0 = project_l1_kl_no_trade([0.6, 0.4, 0.0], [0.2, 0.5, 0.3], penalty=0.0, total=0.5)
+    assert w_kl_p0 == pytest.approx([0.3, 0.2, 0.0], abs=1e-13)
+
+    # All-zero anchor must still hit exact total and satisfy KKT.
+    w_l2_zero_a = project_l1_euclidean_no_trade(
+        [0.5, 0.3, 0.2], [0.0, 0.0, 0.0], penalty=0.05, total=0.6
+    )
+    assert sum(w_l2_zero_a) == pytest.approx(0.6, abs=1e-12)
+    assert all(wi >= -1e-15 for wi in w_l2_zero_a)
+
+    w_kl_zero_a = project_l1_kl_no_trade([0.5, 0.3, 0.2], [0.0, 0.0, 0.0], penalty=0.08, total=0.6)
+    assert sum(w_kl_zero_a) == pytest.approx(0.6, abs=1e-12)
+    assert w_kl_zero_a == pytest.approx([0.3, 0.18, 0.12], abs=1e-12)
+
+    # Randomized KKT optimality checks + runtime budget across 200 instances of d=15.
+    rng = random.Random(123)
+    t0 = time.perf_counter()
+    for trial in range(200):
+        d_dim = 15
+        raw_u = [0.0 if (trial % 5 == 0 and j == 0) else rng.random() + 0.02 for j in range(d_dim)]
+        u_sum = sum(raw_u)
+        target = [x / u_sum for x in raw_u]
+        raw_d = [0.0 if (trial % 4 == 0 and j == 1) else rng.random() + 0.01 for j in range(d_dim)]
+        d_sum = sum(raw_d)
+        anchor = [x / d_sum for x in raw_d]
+        total = 1.0 if trial % 3 != 0 else 0.45
+        lam_l2 = 0.015 if trial % 2 == 0 else 0.002
+        lam_kl = 0.08 if trial % 2 == 0 else 0.01
+
+        # L1-L2 KKT check
+        w_l2 = project_l1_euclidean_no_trade(target, anchor, penalty=lam_l2, total=total)
+        assert sum(w_l2) == pytest.approx(total, abs=1e-11)
+        assert all(wi >= -1e-15 for wi in w_l2)
+        nus_l2 = [
+            -(wi - ui + lam_l2) if wi > di + 1e-11 else -(wi - ui - lam_l2)
+            for wi, ui, di in zip(w_l2, target, anchor, strict=True)
+            if wi > 1e-11 and abs(wi - di) > 1e-11
+        ]
+        if nus_l2:
+            nu = sum(nus_l2) / float(len(nus_l2))
+            for val in nus_l2:
+                assert val == pytest.approx(nu, abs=1e-10)
+            for wi, ui, di in zip(w_l2, target, anchor, strict=True):
+                if wi > 1e-11 and abs(wi - di) <= 1e-11:
+                    assert abs(wi - ui + nu) <= lam_l2 + 1e-10
+
+        # L1-KL KKT check
+        w_kl = project_l1_kl_no_trade(target, anchor, penalty=lam_kl, total=total)
+        assert sum(w_kl) == pytest.approx(total, abs=1e-11)
+        assert all(wi >= -1e-15 for wi in w_kl)
+        nus_kl = [
+            -math.log(wi / ui) - lam_kl if wi > di + 1e-11 else -math.log(wi / ui) + lam_kl
+            for wi, ui, di in zip(w_kl, target, anchor, strict=True)
+            if ui > 1e-15 and wi > 1e-12 and abs(wi - di) > 1e-11
+        ]
+        if nus_kl:
+            nu = sum(nus_kl) / float(len(nus_kl))
+            for val in nus_kl:
+                assert val == pytest.approx(nu, abs=1e-9)
+            for wi, ui, di in zip(w_kl, target, anchor, strict=True):
+                if ui > 1e-15 and abs(wi - di) <= 1e-11:
+                    assert abs(math.log(wi / ui) + nu) <= lam_kl + 1e-9
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"200 L1-L2 + 200 L1-KL solves took {elapsed:.3f}s (expected < 1.0s)"
+
+
+
 def test_turnover_regularized_portfolio_cuts_predictor_churn() -> None:
     ds = generate_regime_stress_dataset(seed=7, n_assets=5)
     raw = FTRLPredictorPortfolio(
@@ -246,4 +329,108 @@ def test_aci_dtaci_coverage_convergence_crash_protection_and_causality() -> None
     ds_pert = replace(ds, return_matrix=tuple(pert_rows))
     res_pert = run_portfolio_backtest(aci, ds_pert, cost_bps=10.0)
     assert res_aci.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
+
+def test_aci_cvar_and_asymmetric_reentry_smoothing() -> None:
+    """Verify Conformal CVaR >= VaR, zero-feedback alpha parity, and asymmetric smoothing."""
+    import random
+
+    aci_var = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.020,
+        risk_measure="var",
+        max_weight=None,
+        cal_window=60,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_cvar = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.020,
+        risk_measure="cvar",
+        reentry_smoothing=0.35,
+        max_weight=None,
+        cal_window=60,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_var.reset(2)
+    aci_cvar.reset(2)
+
+    rng = random.Random(29)
+    strictly_greater_seen = False
+    for day in range(70):
+        w_v = aci_var.select_weights()
+        w_c = aci_cvar.select_weights()
+        # Idempotency check: calling select_weights() twice before update() must be identical.
+        assert aci_cvar.select_weights() == w_c
+        assert sum(w_v) <= 1.0 + 1e-12
+        assert sum(w_c) <= 1.0 + 1e-12
+
+        if aci_cvar.predicted_var is not None and aci_cvar.predicted_risk is not None:
+            # Zero closed-loop feedback: alpha and predicted VaR match bit-for-bit.
+            assert aci_cvar.current_alpha == pytest.approx(aci_var.current_alpha, abs=1e-15)
+            assert aci_cvar.predicted_var == pytest.approx(aci_var.predicted_var, abs=1e-15)
+            if not math.isinf(aci_cvar.predicted_var):
+                assert aci_cvar.predicted_risk >= aci_cvar.predicted_var - 1e-15
+                if aci_cvar.predicted_risk > aci_cvar.predicted_var + 1e-6:
+                    strictly_greater_seen = True
+
+        # Inject fat-tailed shocks on days 30-31, then calm positive returns from day 40+.
+        if day in (30, 31):
+            r = -0.075
+        elif day >= 40:
+            r = 0.002
+        else:
+            r = rng.gauss(0.0, 0.01)
+        aci_var.update([r, r])
+        aci_cvar.update([r, r])
+
+    assert strictly_greater_seen, "Expected CVaR strictly > VaR once fat-tail shocks enter window"
+
+    # Asymmetric smoothing: immediate downward deleveraging on shock, gradual upward ramp in calm.
+    aci_fast = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.015,
+        risk_measure="cvar",
+        reentry_smoothing=None,
+        max_weight=None,
+        cal_window=40,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    aci_smooth = AdaptiveConformalRiskPortfolio(
+        EqualWeightPortfolio(),
+        target_alpha=0.05,
+        var_budget=0.015,
+        risk_measure="cvar",
+        reentry_smoothing=0.25,
+        max_weight=None,
+        cal_window=40,
+        min_cal_observations=20,
+        min_vol_observations=5,
+        exposure_deadband=0.0,
+    )
+    ds = generate_regime_stress_dataset(seed=42, n_assets=6)
+    res_fast = run_portfolio_backtest(aci_fast, ds, cost_bps=10.0)
+    res_smooth = run_portfolio_backtest(aci_smooth, ds, cost_bps=10.0)
+    # Smooth re-entry should strictly cut total turnover across regime transitions.
+    assert sum(res_smooth.turnovers) < sum(res_fast.turnovers)
+
+    # Strict causality check for CVaR + smoothing.
+    t0 = 150
+    pert_rows = list(ds.return_matrix)
+    for t in range(t0, len(pert_rows)):
+        pert_rows[t] = (-0.25,) * ds.n_assets
+    res_pert = run_portfolio_backtest(
+        aci_smooth, replace(ds, return_matrix=tuple(pert_rows)), cost_bps=10.0
+    )
+    assert res_smooth.weights_history[: t0 + 1] == res_pert.weights_history[: t0 + 1]
+
 

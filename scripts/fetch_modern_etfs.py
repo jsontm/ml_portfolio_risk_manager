@@ -54,6 +54,7 @@ YAHOO_CHART_HOSTS: tuple[str, ...] = (
 )
 STOOQ_CSV_TEMPLATE = "https://stooq.com/q/d/l/?s={symbol}.us&i=d"
 FRED_DTB3_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
+YAHOO_TBILL_SYMBOL = "^IRX"
 DEFAULT_USER_AGENT = "Mozilla/5.0"
 
 
@@ -264,11 +265,129 @@ def _parse_fred_dtb3(csv_text: str) -> dict[str, float]:
     return rates
 
 
+def _parse_yahoo_yield_json(raw_json: str, symbol: str = YAHOO_TBILL_SYMBOL) -> dict[str, float]:
+    """Parse annualized percentage yield quotes (e.g., ``^IRX`` 13-week T-bill) from Yahoo v8."""
+    try:
+        payload: dict[str, Any] = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        preview = raw_json.strip()[:120].replace("\n", " ")
+        raise RuntimeError(f"Non-JSON Yahoo yield payload for {symbol}: {preview!r}") from exc
+
+    chart = payload.get("chart")
+    if chart is None or not isinstance(chart, dict):
+        raise RuntimeError(f"Malformed Yahoo yield payload for {symbol}: missing 'chart'.")
+    if chart.get("error"):
+        raise RuntimeError(f"Yahoo Finance error for {symbol}: {chart['error']!r}")
+
+    results = chart.get("result")
+    if not results or not isinstance(results, list) or not isinstance(results[0], dict):
+        raise RuntimeError(f"Empty Yahoo yield result set for {symbol}.")
+
+    first = results[0]
+    timestamps = first.get("timestamp")
+    indicators = first.get("indicators")
+    if (
+        timestamps is None
+        or indicators is None
+        or not isinstance(timestamps, list)
+        or not isinstance(indicators, dict)
+    ):
+        raise RuntimeError(f"Missing timestamps or indicators in Yahoo payload for {symbol}.")
+
+    quote_blocks = indicators.get("quote")
+    adj_blocks = indicators.get("adjclose")
+    series: list[Any] | None = None
+    if (
+        isinstance(quote_blocks, list)
+        and quote_blocks
+        and isinstance(quote_blocks[0], dict)
+        and isinstance(quote_blocks[0].get("close"), list)
+    ):
+        series = quote_blocks[0]["close"]
+    elif (
+        isinstance(adj_blocks, list)
+        and adj_blocks
+        and isinstance(adj_blocks[0], dict)
+        and isinstance(adj_blocks[0].get("adjclose"), list)
+    ):
+        series = adj_blocks[0]["adjclose"]
+
+    if series is None:
+        raise RuntimeError(f"Missing close/adjclose array in Yahoo yield payload for {symbol}.")
+
+    meta = first.get("meta", {})
+    raw_offset = meta.get("gmtoffset", 0) if isinstance(meta, dict) else 0
+    gmt_offset = int(raw_offset) if isinstance(raw_offset, (int, float)) else 0
+
+    rates: dict[str, float] = {}
+    for ts, raw_val in zip(timestamps, series, strict=False):
+        if ts is None or raw_val is None:
+            continue
+        val = float(raw_val)
+        if not math.isfinite(val):
+            continue
+        # Clamp tiny negative T-bill prints (e.g. March 2020 -0.02%) to 0.0% floor.
+        date_str = datetime.fromtimestamp(int(ts) + gmt_offset, tz=timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+        rates[date_str] = max(0.0, val)
+
+    if not rates:
+        raise RuntimeError(f"No valid Yahoo yield observations found for {symbol}.")
+    return rates
+
+
+def _fetch_yahoo_yield_series(
+    *,
+    start_date: str,
+    end_date: str | None = None,
+    symbol: str = YAHOO_TBILL_SYMBOL,
+) -> dict[str, float]:
+    last_exc: Exception | None = None
+    for host in YAHOO_CHART_HOSTS:
+        url = _build_yahoo_chart_url(
+            symbol,
+            start_date=start_date,
+            end_date=end_date,
+            host=host,
+        )
+        try:
+            text = _download_text(url, accept="application/json")
+            return _parse_yahoo_yield_json(text, symbol)
+        except RuntimeError as exc:
+            last_exc = exc
+    raise RuntimeError(f"All Yahoo Finance mirrors failed for {symbol}: {last_exc}") from last_exc
+
+
+def _fetch_risk_free_series(
+    *,
+    start_date: str,
+    end_date: str | None = None,
+    rf_source: Literal["auto", "fred", "yahoo"] = "auto",
+) -> tuple[dict[str, float], str]:
+    """Fetch daily annualized 3-month Treasury yields from FRED DTB3 or Yahoo ``^IRX``."""
+    if rf_source == "fred":
+        return _parse_fred_dtb3(_download_text(FRED_DTB3_CSV_URL)), "fred:DTB3"
+    if rf_source == "yahoo":
+        return _fetch_yahoo_yield_series(start_date=start_date, end_date=end_date), "yahoo:^IRX"
+
+    # Auto mode: fast FRED probe (10s, 1 attempt) with seamless Yahoo ^IRX fallback.
+    try:
+        fred_text = _download_text(FRED_DTB3_CSV_URL, timeout=10.0, max_retries=1)
+        return _parse_fred_dtb3(fred_text), "fred:DTB3"
+    except RuntimeError as exc:
+        print(
+            f"Notice: FRED DTB3 unavailable ({exc}); falling back to Yahoo {YAHOO_TBILL_SYMBOL}.",
+            file=sys.stderr,
+        )
+        return _fetch_yahoo_yield_series(start_date=start_date, end_date=end_date), "yahoo:^IRX"
+
+
 def _align_risk_free_series(
     common_dates: Sequence[str],
     raw_rf: dict[str, float],
 ) -> dict[str, float]:
-    """Align FRED DTB3 daily annualized yields to *common_dates* via carry-forward + backfill."""
+    """Align FRED DTB3 / Yahoo ^IRX daily annualized yields via carry-forward + backfill."""
     if not common_dates:
         return {}
     sorted_rf_dates = sorted(raw_rf.keys())
@@ -297,11 +416,14 @@ def fetch_and_write_modern_etfs(
     output_path: Path = DEFAULT_OUTPUT_CSV,
     include_fred_rf: bool = True,
     source: Literal["yahoo", "stooq"] = "yahoo",
+    rf_source: Literal["auto", "fred", "yahoo"] = "auto",
     request_delay: float = 0.35,
 ) -> Path:
     """Download, align, validate, and atomically write the cross-asset ETF CSV."""
     if source not in {"yahoo", "stooq"}:
         raise ValueError(f"source must be 'yahoo' or 'stooq', got {source!r}.")
+    if rf_source not in {"auto", "fred", "yahoo"}:
+        raise ValueError(f"rf_source must be 'auto', 'fred', or 'yahoo', got {rf_source!r}.")
 
     clean_tickers = [t.strip().upper() for t in tickers]
     series_by_ticker: dict[str, dict[str, float]] = {}
@@ -328,8 +450,13 @@ def fetch_and_write_modern_etfs(
         )
 
     rf_by_date: dict[str, float] = {}
+    rf_label = "none"
     if include_fred_rf:
-        raw_rf = _parse_fred_dtb3(_download_text(FRED_DTB3_CSV_URL))
+        raw_rf, rf_label = _fetch_risk_free_series(
+            start_date=start_date,
+            end_date=end_date,
+            rf_source=rf_source,
+        )
         rf_by_date = _align_risk_free_series(common_dates, raw_rf)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,21 +495,28 @@ def fetch_and_write_modern_etfs(
         risk_free_mode="annual_pct",
     )
     print(
-        f"Wrote validated dataset {output_path} ({source}): {dataset.n_assets} ETFs, "
-        f"{dataset.n_periods} return days ({dataset.start_date} -> {dataset.end_date})."
+        f"Wrote validated dataset {output_path} ({source}, rf={rf_label}): "
+        f"{dataset.n_assets} ETFs, {dataset.n_periods} return days "
+        f"({dataset.start_date} -> {dataset.end_date})."
     )
     return output_path
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fetch 2019-2026 liquid cross-asset ETF CSV + FRED 3M T-bill yields."
+        description="Fetch 2019-2026 liquid cross-asset ETF CSV + 3M T-bill yields."
     )
     parser.add_argument(
         "--source",
         choices=["yahoo", "stooq"],
         default="yahoo",
         help="ETF price provider: 'yahoo' (default, v8 chart adjclose) or 'stooq'.",
+    )
+    parser.add_argument(
+        "--rf-source",
+        choices=["auto", "fred", "yahoo"],
+        default="auto",
+        help="3M T-bill yield provider: 'auto' (FRED DTB3 -> Yahoo ^IRX), 'fred', or 'yahoo'.",
     )
     parser.add_argument(
         "--tickers",
@@ -400,7 +534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--no-rf",
         action="store_true",
-        help="Skip downloading FRED DTB3 3-month Treasury bill rates.",
+        help="Skip downloading 3-month Treasury bill rates.",
     )
     parser.add_argument(
         "--request-delay",
@@ -417,6 +551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_path=args.output,
         include_fred_rf=not args.no_rf,
         source=args.source,
+        rf_source=args.rf_source,
         request_delay=args.request_delay,
     )
     return 0

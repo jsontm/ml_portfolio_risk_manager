@@ -4,10 +4,13 @@ from src.model.epsilon_greedy import EpsilonGreedy, StockHistoryArm
 from src.model.follow_the_regularized_leader import FollowTheRegularizedLeader
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
+    CompositeCostLBFTRLPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
+    LogBarrierONSPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
+    VolumetricBarrierFTRLPortfolio,
 )
 from src.model.overlays import (
     AdaptiveConformalRiskPortfolio,
@@ -33,6 +36,7 @@ from src.model.portfolio_oco import (
 __all__ = [
     "AdaHedgeMetaPortfolio",
     "AdaptiveConformalRiskPortfolio",
+    "CompositeCostLBFTRLPortfolio",
     "DampedOnlineNewtonPortfolio",
     "EpsilonGreedy",
     "EpsilonGreedyPortfolio",
@@ -42,6 +46,7 @@ __all__ = [
     "FollowTheLeaderPortfolio",
     "FollowTheRegularizedLeader",
     "LogBarrierFTRLPortfolio",
+    "LogBarrierONSPortfolio",
     "OnlineFeatureExtractor",
     "PortfolioStrategy",
     "RiskManagedPortfolio",
@@ -50,6 +55,7 @@ __all__ = [
     "StockHistoryArm",
     "TsallisINFPortfolio",
     "TurnoverRegularizedPortfolio",
+    "VolumetricBarrierFTRLPortfolio",
     "project_capped_entropic_simplex",
     "project_capped_simplex",
     "project_l1_euclidean_no_trade",

@@ -251,3 +251,63 @@ def test_fetch_modern_etfs_yahoo_v8_parser_failover_and_write(
     assert ds.returns["SPY"][0] == pytest.approx(0.01, rel=1e-12)
 
 
+def test_fetch_modern_etfs_fred_timeout_falls_back_to_yahoo_irx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from scripts import fetch_modern_etfs as fme
+
+    ts_list = [1577975400, 1578061800, 1578321000]
+
+    def _yahoo_close_json(vals: list[float | None]) -> str:
+        return json.dumps(
+            {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"gmtoffset": -18000},
+                            "timestamp": ts_list,
+                            "indicators": {"quote": [{"close": vals}]},
+                        }
+                    ],
+                    "error": None,
+                }
+            }
+        )
+
+    def _fake_download(url: str, **_: object) -> str:
+        if "fred.stlouisfed.org" in url:
+            raise RuntimeError("FRED timed out")
+        if "%5EIRX?" in url:
+            # Includes a tiny negative print (-0.02%) that must clamp cleanly to 0.0%
+            return _yahoo_close_json([1.50, -0.02, 4.25])
+        if "/SPY?" in url:
+            return _yahoo_close_json([300.0, 303.0, 306.0])
+        if "/TLT?" in url:
+            return _yahoo_close_json([130.0, 131.3, 130.65])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(fme, "_download_text", _fake_download)
+    out_csv = tmp_path / "irx_fallback.csv"
+    fme.fetch_and_write_modern_etfs(
+        tickers=("SPY", "TLT"),
+        start_date="2020-01-01",
+        output_path=out_csv,
+        include_fred_rf=True,
+        source="yahoo",
+        rf_source="auto",
+        request_delay=0.0,
+    )
+    ds = AlignedStockDataset.from_adjusted_csv(
+        out_csv,
+        risk_free_column="RF_PCT_ANN",
+        risk_free_mode="annual_pct",
+    )
+    assert ds.risk_free_returns is not None
+    assert ds.risk_free_returns[0] == pytest.approx(0.0, abs=1e-12)
+    assert ds.risk_free_returns[1] == pytest.approx((1.0425) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+
+
+

@@ -6,7 +6,7 @@
     <title>ML Portfolio Risk Manager — Interactive Backtest Explorer</title>
     <meta
       name="description"
-      content="Interactive strictly causal backtest explorer comparing 20 classical & post-2019 Online Portfolio Selection, conformal tail-risk (DtACI), turnover-regularized, bandit (Tsallis-INF), and scale-free AdaHedge strategies across multiple transaction-cost regimes."
+      content="Interactive strictly causal backtest explorer comparing 25 classical & post-2019 Online Portfolio Selection, Volumetric-Barrier FTRL (2025), Composite Cost LB-FTRL, LB-ONS, conformal VaR/CVaR (DtACI), maximally coupled Tsallis-INF, and Fixed-Share AdaHedge strategies across multiple transaction-cost regimes."
     />
     <link
       rel="icon"
@@ -31,10 +31,11 @@
           </p>
           <h1 class="page-title">ML Portfolio Risk Manager</h1>
           <p class="page-subtitle">
-            Compare 20 zero-lookahead strategies—spanning classical OCO, Optimistic
-            Log-Barrier FTRL (2023), Soft-Bayes, Damped ONS, Tsallis-INF, L1-KL turnover
-            regularization, DtACI conformal tail-risk control, and scale-free AdaHedge—across
-            four transaction-cost regimes with Newey-West HAC, Deflated Sharpe, and FDR tests.
+            Compare 25 zero-lookahead strategies—spanning classical OCO, Optimistic &amp;
+            Composite-Cost Log-Barrier FTRL, Volumetric-Barrier FTRL (2025), Soft-Bayes,
+            Dim-Scaled Damped ONS &amp; LB-ONS, Maximally Coupled Tsallis-INF, DtACI Conformal
+            VaR/CVaR, and Fixed-Share AdaHedge—across four transaction-cost regimes with
+            Newey-West HAC, Deflated Sharpe, and FDR tests.
           </p>
         </div>
 
@@ -204,12 +205,12 @@
         <section id="strategy-controls" class="strategy-controls" aria-label="Strategy filters">
           <div class="preset-row">
             <span class="preset-label">Presets:</span>
-            <button type="button" class="preset-btn" data-preset="featured">Featured (7)</button>
+            <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
             <button type="button" class="preset-btn" data-preset="modern_ops">Modern OPS</button>
             <button type="button" class="preset-btn" data-preset="risk">Risk Controls</button>
             <button type="button" class="preset-btn" data-preset="friction">Friction-Aware</button>
             <button type="button" class="preset-btn" data-preset="bandits">Bandits</button>
-            <button type="button" class="preset-btn" data-preset="all">All 20</button>
+            <button type="button" class="preset-btn" data-preset="all">All 25</button>
           </div>
           <div id="strategy-chips" class="chip-grid" role="group" aria-label="Toggle strategies"></div>
         </section>
