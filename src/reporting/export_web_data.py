@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import operator
 import os
 import sys
 import tempfile
@@ -24,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from src.data.api_calls import REPO_ROOT
+from src.data.json_functions import AlignedStockDataset
 from src.model.portfolio_oco import EpsilonGreedyPortfolio
 from src.reporting.main_report import (
     DEFAULT_OUTPUT_DIR,
@@ -649,6 +652,193 @@ def _quantize_weekly_weights(
     return dates, {"labels": labels, "series": series}
 
 
+def _quantize_signed_permille(values: Sequence[float], *, target_sum: int = 1000) -> list[int]:
+    """Quantize signed fractions summing to ~1.0 into exact-sum signed permille integers."""
+    n = len(values)
+    if n == 0:
+        return []
+    scaled = [float(v) * float(target_sum) for v in values]
+    rounded = [round(v) for v in scaled]
+    diff = target_sum - sum(rounded)
+    if diff > 0:
+        order = sorted(range(n), key=lambda i: scaled[i] - float(rounded[i]), reverse=True)
+        for idx in order[:diff]:
+            rounded[idx] += 1
+    elif diff < 0:
+        order = sorted(range(n), key=lambda i: scaled[i] - float(rounded[i]))
+        for idx in order[: (-diff)]:
+            rounded[idx] -= 1
+    return rounded
+
+
+def precompute_causal_ewma_covariances(
+    dataset: AlignedStockDataset,
+    *,
+    ewma_decay: float = 0.5 ** (1.0 / 63.0),
+    shrinkage: float = 0.25,
+    diag_floor: float = 1e-6,
+    trading_days: int = 252,
+) -> list[list[list[float]] | None]:
+    """Precompute strictly causal shrunk annualized 63d-EWMA covariances ``Sigma_t``.
+
+    Entry ``t`` uses ONLY returns from ``0 .. t - 1`` (matching :class:`OnlineERCPortfolio`
+    and :class:`OnlineSchurPortfolio` with zero lookahead) and is ``None`` during warmup.
+    """
+    n_periods = dataset.n_periods
+    d = dataset.n_assets
+    if n_periods == 0 or d == 0:
+        return []
+
+    min_cov_obs = min(max(20, d), max(2, n_periods // 5))
+    td = float(trading_days)
+    one_minus_s = 1.0 - shrinkage
+    one_minus_lam = 1.0 - ewma_decay
+
+    ewma_cov = [[0.0] * d for _ in range(d)]
+    covs_by_day: list[list[list[float]] | None] = [None] * n_periods
+
+    for t in range(n_periods):
+        if t >= min_cov_obs:
+            shrunk = [[0.0] * d for _ in range(d)]
+            for i in range(d):
+                row_in = ewma_cov[i]
+                row_out = shrunk[i]
+                row_out[i] = max(diag_floor, row_in[i] * td + diag_floor)
+                for j in range(i + 1, d):
+                    val = one_minus_s * (row_in[j] * td)
+                    row_out[j] = val
+                    shrunk[j][i] = val
+            covs_by_day[t] = shrunk
+
+        # Update causal EWMA covariance strictly AFTER recording Sigma_t for day t.
+        row = dataset.return_matrix[t]
+        if t == 0:
+            for i in range(d):
+                ri = float(row[i])
+                row_i = ewma_cov[i]
+                for j in range(i, d):
+                    val = ri * float(row[j])
+                    row_i[j] = val
+                    ewma_cov[j][i] = val
+        else:
+            for i in range(d):
+                ri = float(row[i])
+                row_i = ewma_cov[i]
+                for j in range(i, d):
+                    val = ewma_decay * row_i[j] + one_minus_lam * (ri * float(row[j]))
+                    row_i[j] = val
+                    ewma_cov[j][i] = val
+
+    return covs_by_day
+
+
+def compute_euler_risk_budget(
+    result: BacktestResult,
+    causal_covs: Sequence[list[list[float]] | None],
+    regime_presets: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute signed causal Euler Risk Contributions & Diversification Ratio per regime.
+
+    Guards 100%-cash states (``w^T Sigma w <= 1e-10``) so zero-variance days never divide
+    by zero, and preserves negative hedging risk contributions (e.g., ``TLT`` in 2020)
+    while maintaining Euler's exact identity ``sum_i RC_i == 1000`` permille.
+    """
+    n_periods = len(result.dates)
+    d = len(result.tickers)
+    dates = result.dates
+
+    presets_list = list(regime_presets) if regime_presets else [
+        {"id": "full", "start": None, "end": None}
+    ]
+    if not any(p.get("id") == "full" for p in presets_list):
+        presets_list.insert(0, {"id": "full", "start": None, "end": None})
+
+    by_regime: dict[str, dict[str, Any]] = {}
+    for preset in presets_list:
+        pid = str(preset.get("id", "full"))
+        start_s = preset.get("start")
+        end_s = preset.get("end")
+
+        s_idx = 0
+        e_idx = n_periods - 1
+        if start_s is not None:
+            found = next((idx for idx, dt in enumerate(dates) if dt >= start_s), -1)
+            if found < 0:
+                continue
+            s_idx = found
+        if end_s is not None:
+            found_end = -1
+            for idx in range(n_periods - 1, -1, -1):
+                if dates[idx] <= end_s:
+                    found_end = idx
+                    break
+            if found_end < 0:
+                continue
+            e_idx = found_end
+        if e_idx < s_idx:
+            continue
+
+        eval_days = 0
+        active_days = 0
+        cash_sum = 0.0
+        inv_w_accum = [0.0] * d
+        rc_accum = [0.0] * d
+        dr_accum = 0.0
+
+        for t in range(s_idx, e_idx + 1):
+            cov = causal_covs[t]
+            if cov is None:
+                continue
+            eval_days += 1
+            cash_sum += float(result.cash_weights[t])
+
+            w = result.weights_history[t]
+            w_sum = sum(w)
+            if w_sum <= 1e-6:
+                continue
+
+            sigma_w = [float(sum(map(operator.mul, cov[i], w))) for i in range(d)]
+            port_var = float(sum(map(operator.mul, w, sigma_w)))
+            if port_var <= 1e-10:
+                continue
+
+            active_days += 1
+            inv_w_sum = 1.0 / w_sum
+            inv_port_var = 1.0 / port_var
+            weighted_vol = 0.0
+            for i in range(d):
+                wi = w[i]
+                inv_w_accum[i] += wi * inv_w_sum
+                rc_accum[i] += (wi * sigma_w[i]) * inv_port_var
+                weighted_vol += wi * math.sqrt(max(1e-15, cov[i][i]))
+            dr_accum += weighted_vol / math.sqrt(port_var)
+
+        if eval_days == 0:
+            continue
+
+        if active_days > 0:
+            inv_act = 1.0 / float(active_days)
+            mean_w = [v * inv_act for v in inv_w_accum]
+            mean_rc = [v * inv_act for v in rc_accum]
+            by_regime[pid] = {
+                "w": _quantize_signed_permille(mean_w, target_sum=1000),
+                "rc": _quantize_signed_permille(mean_rc, target_sum=1000),
+                "dr": round(dr_accum * inv_act, 3),
+                "act": round((float(active_days) / float(eval_days)) * 100.0, 1),
+                "cash": round((cash_sum / float(eval_days)) * 100.0, 1),
+            }
+        else:
+            by_regime[pid] = {
+                "w": [0] * d,
+                "rc": [0] * d,
+                "dr": 1.0,
+                "act": 0.0,
+                "cash": 100.0,
+            }
+
+    return by_regime
+
+
 _COST_AWARE_STRATEGIES: frozenset[str] = frozenset(
     {
         "risk_managed_eg",
@@ -780,6 +970,7 @@ def export_web_data_bundle(
         by_bps: dict[str, Any] = {}
         weights_strategies: dict[str, Any] = {}
         weight_dates: list[str] = []
+        causal_covs = precompute_causal_ewma_covariances(dataset)
 
         for bps in clean_bps:
             bps_key = f"{bps:g}"
@@ -846,6 +1037,11 @@ def export_web_data_bundle(
                         sample_step=weight_sample_step,
                         top_k=6,
                     )
+                    w_payload["risk_budget"] = compute_euler_risk_budget(
+                        res,
+                        causal_covs,
+                        ds_meta["regime_presets"],
+                    )
                     if not weight_dates:
                         weight_dates = w_dates
                     weights_strategies[s_name] = w_payload
@@ -903,6 +1099,7 @@ def export_web_data_bundle(
             "cost_bps": default_bps,
             "sample_step": weight_sample_step,
             "unit": "permille",
+            "tickers": list(dataset.tickers),
             "dates": weight_dates,
             "strategies": weights_strategies,
         }

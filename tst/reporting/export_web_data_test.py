@@ -126,10 +126,11 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
             assert abs(decoded[-1] - strat["cumulative_return"]) <= 0.00015
             assert strat["deflated_sharpe_ratio"] is not None
 
-    # Verify quantized weekly weights sum to exact 1000 permille at every timestamp.
+    # Verify quantized weekly weights and signed causal Euler risk budgets sum to exact 1000.
     weights_big = json.loads(written["weights_big.json"].read_text(encoding="utf-8"))
     assert weights_big["schema_version"] == BUNDLE_SCHEMA_VERSION
     assert weights_big["unit"] == "permille"
+    assert len(weights_big["tickers"]) == 15
     n_weeks = len(weights_big["dates"])
     assert 150 <= n_weeks <= 210
     for strat_id, w_obj in weights_big["strategies"].items():
@@ -141,6 +142,17 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
         for t in range(n_weeks):
             col_sum = sum(band[t] for band in series)
             assert col_sum == 1000, f"{strat_id} weights summed to {col_sum} != 1000 at t={t}"
+        rb_full = w_obj["risk_budget"]["full"]
+        assert len(rb_full["w"]) == 15
+        assert len(rb_full["rc"]) == 15
+        assert sum(rb_full["w"]) == 1000
+        assert sum(rb_full["rc"]) == 1000
+        assert rb_full["dr"] >= 1.0
+        assert 0.0 < rb_full["act"] <= 100.0
+
+    # Online ERC should keep Euler risk contributions tightly clustered near 1000/15 (~67).
+    erc_rc = weights_big["strategies"]["online_erc"]["risk_budget"]["full"]["rc"]
+    assert max(erc_rc) - min(erc_rc) < 25
 
 
 def test_reprice_backtest_result_exact_parity() -> None:
@@ -248,5 +260,103 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     assert decoded_rf == pytest.approx(list(synth.risk_free_returns), abs=2e-6)
     assert set(ds_modern["by_bps"].keys()) == {"0", "10"}
     assert len(ds_modern["by_bps"]["10"]["strategies"]) == 28
+
+
+def test_euler_risk_budget_preserves_negative_hedges_causality_and_cash_guard() -> None:
+    """Euler risk budget preserves negative hedging RC, has zero lookahead, and guards 100% cash."""
+    import random
+
+    from src.data.json_functions import AlignedStockDataset
+    from src.model.portfolio_oco import EqualWeightPortfolio
+    from src.reporting.export_web_data import (
+        compute_euler_risk_budget,
+        precompute_causal_ewma_covariances,
+    )
+    from src.reporting.metrics import BacktestResult, run_portfolio_backtest
+
+    rng = random.Random(123)
+    n_periods = 140
+    rows: list[tuple[float, float, float]] = []
+    for _ in range(n_periods):
+        mkt = rng.gauss(0.0, 0.015)
+        eq1 = mkt + rng.gauss(0.0, 0.005)
+        eq2 = mkt + rng.gauss(0.0, 0.005)
+        # Strong negative-beta Treasury hedge (rho ~ -0.75 vs equities).
+        hedge = -0.60 * mkt + rng.gauss(0.0, 0.004)
+        rows.append((eq1, eq2, hedge))
+
+    def _build_ds(ret_rows: list[tuple[float, float, float]]) -> AlignedStockDataset:
+        tickers = ("EQ1", "EQ2", "HEDGE")
+        prices: dict[str, list[float]] = {t: [100.0] for t in tickers}
+        for r in ret_rows:
+            for j, t in enumerate(tickers):
+                prices[t].append(prices[t][-1] * (1.0 + r[j]))
+        price_dates = tuple(
+            f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(len(ret_rows) + 1)
+        )
+        return AlignedStockDataset(
+            tickers=tickers,
+            price_dates=price_dates,
+            dates=price_dates[1:],
+            prices={t: tuple(v) for t, v in prices.items()},
+            returns={
+                t: tuple(ret_rows[i][j] for i in range(len(ret_rows)))
+                for j, t in enumerate(tickers)
+            },
+            return_matrix=tuple(ret_rows),
+            uses_adjusted_close={t: False for t in tickers},
+            anomalies=(),
+        )
+
+    ds_base = _build_ds(rows)
+    split = 70
+    rows_pert = list(rows)
+    for t in range(split, n_periods):
+        rows_pert[t] = (-0.20, 0.25, 0.15)
+    ds_pert = _build_ds(rows_pert)
+
+    covs_base = precompute_causal_ewma_covariances(ds_base)
+    covs_pert = precompute_causal_ewma_covariances(ds_pert)
+
+    # Strict causality: day-split return perturbation must not alter Sigma_t for t <= split.
+    assert covs_base[: split + 1] == covs_pert[: split + 1]
+
+    res_ew = run_portfolio_backtest(EqualWeightPortfolio(), ds_base, cost_bps=0.0)
+    rb_ew = compute_euler_risk_budget(
+        res_ew,
+        covs_base,
+        [{"id": "full", "start": None, "end": None}],
+    )["full"]
+    assert sum(rb_ew["w"]) == 1000
+    assert sum(rb_ew["rc"]) == 1000
+    # Negative-beta hedge must exhibit strictly negative signed Euler Risk Contribution!
+    assert rb_ew["rc"][2] < -20
+    assert rb_ew["dr"] > 1.2
+
+    # 100% Cash zero-variance guard must never divide by zero or produce NaN.
+    cash_only = BacktestResult(
+        strategy_name="cash_only",
+        dates=ds_base.dates,
+        tickers=ds_base.tickers,
+        weights_history=tuple((0.0, 0.0, 0.0) for _ in range(n_periods)),
+        cash_weights=tuple(1.0 for _ in range(n_periods)),
+        gross_returns=tuple(0.0 for _ in range(n_periods)),
+        net_returns=tuple(0.0 for _ in range(n_periods)),
+        turnovers=tuple(0.0 for _ in range(n_periods)),
+        transaction_costs=tuple(0.0 for _ in range(n_periods)),
+        cumulative_gross_returns=tuple(0.0 for _ in range(n_periods)),
+        cumulative_net_returns=tuple(0.0 for _ in range(n_periods)),
+        chosen_assets=tuple(0 for _ in range(n_periods)),
+    )
+    rb_cash = compute_euler_risk_budget(
+        cash_only,
+        covs_base,
+        [{"id": "full", "start": None, "end": None}],
+    )["full"]
+    assert rb_cash["act"] == 0.0
+    assert rb_cash["cash"] == 100.0
+    assert rb_cash["rc"] == [0, 0, 0]
+    assert rb_cash["w"] == [0, 0, 0]
+    assert rb_cash["dr"] == 1.0
 
 
