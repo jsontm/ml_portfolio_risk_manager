@@ -40,11 +40,18 @@ jobs:
         run: |
           python3 -c "
           import json
-          m = json.load(open('web/data/manifest.json'))
-          print('Datasets exported:', m['dataset_order'])
+          from pathlib import Path
+          from src.reporting.export_web_data import verify_bundle_budgets
+          web_data = Path('web/data')
+          m = json.load(open(web_data / 'manifest.json'))
+          print('Schema version:', m['schema_version'], '| Datasets:', m['dataset_order'])
           for k in m['dataset_order']:
               d = m['datasets'][k]
               print(f\"  - {k}: {d['start_date']} -> {d['end_date']} ({d['n_periods']}d, RF={d.get('has_risk_free')})\")
+          files = {p.name: p for p in web_data.glob('*.json')}
+          sizes = verify_bundle_budgets(files)
+          for fname, sz in sorted(sizes.items()):
+              print(f'  [OK] {fname:<28} {sz/1024:.1f} KiB ({sz:,d} B)')
           "
 
       - name: Prepare GitHub Pages bundle
