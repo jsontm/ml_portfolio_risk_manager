@@ -498,6 +498,65 @@ def simulate_random_choice_baseline(
     return cum_returns
 
 
+def simulate_random_choice_baseline_multi_bps(
+    return_matrix: Sequence[Sequence[float]],
+    *,
+    n_trials: int = 500,
+    bps_presets: Sequence[float] = (0.0, 10.0, 25.0, 50.0),
+    seed: int = 42,
+) -> dict[float, list[float]]:
+    """Simulate ``n_trials`` of daily uniform random single-stock selection across multiple bps.
+
+    Draws the exact same ``random.Random(seed)`` arm trajectory once and accumulates wealth
+    for every requested ``cost_bps`` preset simultaneously, achieving exact parity with
+    independent calls to :func:`simulate_random_choice_baseline` at ``len(bps_presets)``x
+    lower RNG overhead.
+    """
+    if not return_matrix:
+        raise ValueError("return_matrix must be non-empty.")
+    n_assets = len(return_matrix[0])
+    if n_assets < 1:
+        raise ValueError("return_matrix rows must contain at least 1 asset.")
+    if n_trials < 1:
+        raise ValueError(f"n_trials must be >= 1, got {n_trials!r}.")
+    clean_bps = tuple(float(b) for b in bps_presets)
+    if not clean_bps:
+        raise ValueError("bps_presets must contain at least one cost value.")
+    for bps in clean_bps:
+        if not math.isfinite(bps) or bps < 0.0:
+            raise ValueError(f"cost_bps must be finite and >= 0, got {bps!r}.")
+
+    unique_bps = tuple(dict.fromkeys(clean_bps))
+    n_bps = len(unique_bps)
+    one_minus_costs = tuple(1.0 - (b / 10_000.0) for b in unique_bps)
+    results: dict[float, list[float]] = {b: [] for b in unique_bps}
+    result_lists = tuple(results[b] for b in unique_bps)
+
+    rng = random.Random(seed)
+    randrange = rng.randrange
+    min_wealth = _MIN_WEALTH
+
+    for _ in range(n_trials):
+        wealths = [1.0] * n_bps
+        prev_arm = -1
+        for row in return_matrix:
+            arm = randrange(n_assets)
+            one_plus_gross = 1.0 + float(row[arm])
+            if prev_arm >= 0 and arm != prev_arm:
+                for k in range(n_bps):
+                    step = one_plus_gross * one_minus_costs[k]
+                    wealths[k] *= step if step > min_wealth else min_wealth
+            else:
+                step = one_plus_gross if one_plus_gross > min_wealth else min_wealth
+                for k in range(n_bps):
+                    wealths[k] *= step
+            prev_arm = arm
+        for k in range(n_bps):
+            result_lists[k].append(wealths[k] - 1.0)
+
+    return results
+
+
 @dataclass(frozen=True)
 class CostModel:
     """Institutional microstructure transaction-cost model.

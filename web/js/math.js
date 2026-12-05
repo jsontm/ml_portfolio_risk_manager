@@ -31,10 +31,16 @@ export function fmtEVal(val) {
   return `${val.toFixed(2)}×`;
 }
 
-export function decodeTrace(rawInt, scale = 10000, isDelta = false) {
+export function decodeTrace(rawInt, scale = 10000, encoding = "bps") {
   const n = rawInt ? rawInt.length : 0;
   const out = new Float64Array(n);
-  if (isDelta) {
+  if (encoding === "log_bps_delta") {
+    let acc = 0;
+    for (let i = 0; i < n; i += 1) {
+      acc += rawInt[i];
+      out[i] = Math.expm1(acc / scale);
+    }
+  } else if (encoding === true || encoding === "delta_bps") {
     let acc = 0;
     for (let i = 0; i < n; i += 1) {
       acc += rawInt[i];
@@ -44,6 +50,21 @@ export function decodeTrace(rawInt, scale = 10000, isDelta = false) {
     for (let i = 0; i < n; i += 1) {
       out[i] = rawInt[i] / scale;
     }
+  }
+  return out;
+}
+
+/**
+ * Reconstruct exact integer permille allocation weights (0..1000) from
+ * lossless first-difference deltas (``series_delta_permille``).
+ */
+export function decodeDeltaPermille(deltas) {
+  const n = deltas ? deltas.length : 0;
+  const out = new Int16Array(n);
+  let acc = 0;
+  for (let i = 0; i < n; i += 1) {
+    acc += deltas[i];
+    out[i] = acc;
   }
   return out;
 }

@@ -20,6 +20,7 @@ import {
   computeDrawdownSeries,
   computeNumeraireEProcess,
   computeRollingSharpeSeries,
+  decodeDeltaPermille,
   decodeRiskFreeDaily,
   decodeTrace,
   fmtEVal,
@@ -42,13 +43,14 @@ const DATA_DIR = "./data";
 const state = {
   manifest: null,
   strategyMetaById: new Map(),
-  datasetCache: new Map(), // dsId -> ds JSON
-  weightsCache: new Map(), // dsId -> weights JSON
+  datasetCache: new Map(), // dsId -> normalized ds JSON (with by_bps map)
+  weightsCache: new Map(), // dsId -> weights JSON (decoded series)
   rfDailyCache: new Map(), // dsId -> Float64Array | null
   decodedTraceCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   drawdownCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   rollingSharpeCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   eProcessCache: new Map(), // `${dsId}:${bps}:${stratId}:${startIdx}` -> Float64Array
+  loadSeq: 0, // Monotonic sequence guard against out-of-order async chunk loads
   dataset: "big",
   bps: "10",
   view: "returns",
@@ -136,7 +138,7 @@ function getCurrentDataset() {
 
 function getCurrentSnapshot() {
   const ds = getCurrentDataset();
-  if (!ds) return null;
+  if (!ds || !ds.by_bps) return null;
   return ds.by_bps[state.bps] || ds.by_bps[ds.default_bps] || null;
 }
 
@@ -160,15 +162,17 @@ function getDecodedTrace(dsId, bpsKey, strategyId) {
     return state.decodedTraceCache.get(cacheKey);
   }
   const ds = state.datasetCache.get(dsId);
-  if (!ds) return new Float64Array(0);
+  if (!ds || !ds.by_bps) return new Float64Array(0);
   const snap = ds.by_bps[bpsKey];
   if (!snap) return new Float64Array(0);
-  const scale = ds.trace_scale || 10000;
+  const scale = snap.trace_scale || ds.trace_scale || 10000;
   let out;
-  if (snap.traces_delta_bps && snap.traces_delta_bps[strategyId]) {
-    out = decodeTrace(snap.traces_delta_bps[strategyId], scale, true);
+  if (snap.traces_log_bps_delta && snap.traces_log_bps_delta[strategyId]) {
+    out = decodeTrace(snap.traces_log_bps_delta[strategyId], scale, "log_bps_delta");
+  } else if (snap.traces_delta_bps && snap.traces_delta_bps[strategyId]) {
+    out = decodeTrace(snap.traces_delta_bps[strategyId], scale, "delta_bps");
   } else {
-    out = decodeTrace(snap.traces_bps?.[strategyId], scale, false);
+    out = decodeTrace(snap.traces_bps?.[strategyId], scale, "bps");
   }
   state.decodedTraceCache.set(cacheKey, out);
   return out;
@@ -293,6 +297,32 @@ function renderManifestControls() {
     if (s.id === state.allocStrategy) opt.selected = true;
     dom.allocationSelect.appendChild(opt);
   });
+
+  // Dynamically populate strategy count labels from manifest (supports K=28..31+ cleanly)
+  const totalK = state.manifest.strategies.length;
+  const nonBenchK = state.manifest.strategies.filter(
+    (s) => s.id !== "equal_weight",
+  ).length;
+  const featK = (state.manifest.presets?.featured || []).length;
+  const allPresetBtn = document.querySelector('.preset-btn[data-preset="all"]');
+  if (allPresetBtn) allPresetBtn.textContent = `All ${totalK}`;
+  const featPresetBtn = document.querySelector(
+    '.preset-btn[data-preset="featured"]',
+  );
+  if (featPresetBtn && featK > 0) {
+    featPresetBtn.textContent = `Featured (${featK})`;
+  }
+  const corrAllBtn = document.querySelector('[data-corr-matrix="all"]');
+  if (corrAllBtn) {
+    corrAllBtn.textContent = `All ${totalK}`;
+    corrAllBtn.title = `All ${totalK} strategies Ward-clustered overview`;
+  }
+  const pboNonBenchOpt = document.querySelector(
+    '#ql-pbo-scope option[value="all_non_bench"]',
+  );
+  if (pboNonBenchOpt) {
+    pboNonBenchOpt.textContent = `All Non-Bench (${nonBenchK})`;
+  }
 }
 
 function renderRegimePresets() {
@@ -493,6 +523,14 @@ function renderChips() {
   });
 }
 
+function formatWeightCadence(sampleStep) {
+  const step = Number(sampleStep) || 5;
+  if (step <= 1) return "Daily";
+  if (step <= 6) return "Weekly";
+  if (step <= 12) return "Bi-Weekly";
+  return "Monthly";
+}
+
 function getActiveEulerRegimeId() {
   return state.activeRegime || "full";
 }
@@ -550,7 +588,9 @@ function renderAllocationLegend() {
   }
 
   if (dom.allocationMeta) {
-    dom.allocationMeta.textContent = `Weekly Top-6 + Other + Cash (${wData.cost_bps} bps)`;
+    dom.allocationMeta.textContent = `${formatWeightCadence(
+      wData.sample_step,
+    )} Top-6 + Other + Cash (${wData.cost_bps} bps)`;
   }
   obj.labels.forEach((lbl, idx) => {
     const item = document.createElement("span");
@@ -1260,16 +1300,53 @@ function applySanitizedUrlParams(params) {
   return viewParam && validViews.has(viewParam) ? viewParam : "returns";
 }
 
-async function ensureDatasetLoaded(dsId) {
-  if (state.datasetCache.has(dsId)) return state.datasetCache.get(dsId);
+async function fetchJsonStrict(filename) {
+  const res = await fetch(`${DATA_DIR}/${filename}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${filename}`);
+  return res.json();
+}
+
+async function ensureDatasetLoaded(dsId, bpsKey = state.bps) {
   const meta = state.manifest.datasets[dsId];
+  const cached = state.datasetCache.get(dsId);
+
+  // Schema v4: per-dataset metadata + lazy per-bps chunk (parallel fetch on initial load).
+  if (meta.meta_file && meta.bps_files) {
+    const targetBps = meta.bps_files[bpsKey]
+      ? bpsKey
+      : state.manifest.default_bps || Object.keys(meta.bps_files)[0];
+    const needMeta = !cached;
+    const needBps = !cached || !cached.by_bps || !cached.by_bps[targetBps];
+    if (!needMeta && !needBps) return cached;
+
+    dom.loading.textContent = needMeta
+      ? `Loading ${meta.short_label}...`
+      : `Loading ${meta.short_label} (${targetBps} bps)...`;
+    dom.loading.classList.remove("hidden");
+
+    const [metaJson, bpsJson] = await Promise.all([
+      needMeta ? fetchJsonStrict(meta.meta_file) : Promise.resolve(null),
+      needBps ? fetchJsonStrict(meta.bps_files[targetBps]) : Promise.resolve(null),
+    ]);
+
+    let merged = state.datasetCache.get(dsId);
+    if (!merged && metaJson) {
+      merged = { ...metaJson, by_bps: {} };
+      state.datasetCache.set(dsId, merged);
+    }
+    if (merged && bpsJson) {
+      if (!merged.by_bps) merged.by_bps = {};
+      merged.by_bps[targetBps] = bpsJson;
+    }
+    return merged;
+  }
+
+  // Legacy schema v2/v3 fallback: single ds_<id>.json containing all bps snapshots.
+  if (cached) return cached;
   dom.loading.textContent = `Loading ${meta.short_label}...`;
   dom.loading.classList.remove("hidden");
-  const res = await fetch(`${DATA_DIR}/${meta.data_file}`);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${meta.data_file}`);
-  const payload = await res.json();
+  const payload = await fetchJsonStrict(meta.data_file);
   state.datasetCache.set(dsId, payload);
-  dom.loading.classList.add("hidden");
   return payload;
 }
 
@@ -1278,13 +1355,17 @@ async function ensureWeightsLoaded(dsId) {
   const meta = state.manifest.datasets[dsId];
   dom.loading.textContent = `Loading ${meta.short_label} allocations...`;
   dom.loading.classList.remove("hidden");
-  const res = await fetch(`${DATA_DIR}/${meta.weights_file}`);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${meta.weights_file}`);
+  const payload = await fetchJsonStrict(meta.weights_file);
+  if (payload && payload.strategies) {
+    Object.values(payload.strategies).forEach((entry) => {
+      if (entry && !entry.series && Array.isArray(entry.series_delta_permille)) {
+        entry.series = entry.series_delta_permille.map((deltas) =>
+          decodeDeltaPermille(deltas),
+        );
+      }
+    });
   }
-  const payload = await res.json();
   state.weightsCache.set(dsId, payload);
-  dom.loading.classList.add("hidden");
   return payload;
 }
 
@@ -1316,7 +1397,7 @@ function setAllocMode(nextMode) {
     dom.interactionHint.textContent =
       state.allocMode === "euler"
         ? "Hover asset bars for causal Weight vs. signed Euler RC"
-        : "Hover timeline to inspect weekly weights";
+        : "Hover timeline to inspect portfolio weights";
     renderRegimePresets();
     renderAllocationLegend();
     renderChart();
@@ -1367,7 +1448,7 @@ async function setView(nextView) {
     : isWeights
       ? state.allocMode === "euler"
         ? "Hover asset bars for causal Weight vs. signed Euler RC"
-        : "Hover timeline to inspect weekly weights"
+        : "Hover timeline to inspect portfolio weights"
       : isQuantLab
         ? state.quantLab.subMode === "corr_pbo"
           ? "Hover matrix cells for ρ · Hover bars for logit counts"
@@ -1379,11 +1460,15 @@ async function setView(nextView) {
   renderRegimePresets();
 
   if (isWeights) {
+    const targetDs = state.dataset;
     try {
-      await ensureWeightsLoaded(state.dataset);
+      await ensureWeightsLoaded(targetDs);
+      if (state.dataset !== targetDs || state.view !== "weights") return;
+      dom.loading.classList.add("hidden");
       renderAllocationLegend();
       renderChart();
     } catch (err) {
+      if (state.dataset !== targetDs || state.view !== "weights") return;
       dom.loading.textContent = `Unable to load weights (${err.message}).`;
       dom.loading.classList.remove("hidden");
     }
@@ -1397,7 +1482,9 @@ async function setView(nextView) {
   requestAnimationFrame(notifyParentHeight);
 }
 
-function setBps(nextBps) {
+async function setBps(nextBps) {
+  const seq = ++state.loadSeq;
+  const targetDs = state.dataset;
   state.bps = nextBps;
   state.hoverIndex = null;
   state.hoverFrontierId = null;
@@ -1415,17 +1502,28 @@ function setBps(nextBps) {
     );
   });
 
-  updateDatasetMetaAndKpis();
-  if (state.view === "table") {
-    renderTable();
-  } else if (state.view === "quant_lab") {
-    renderQuantLab(false);
-  } else {
-    renderChart();
+  try {
+    await ensureDatasetLoaded(targetDs, nextBps);
+    if (seq !== state.loadSeq) return;
+    dom.loading.classList.add("hidden");
+    updateDatasetMetaAndKpis();
+    if (state.view === "table") {
+      renderTable();
+    } else if (state.view === "quant_lab") {
+      renderQuantLab(false);
+    } else {
+      renderChart();
+    }
+  } catch (err) {
+    if (seq !== state.loadSeq) return;
+    dom.loading.textContent = `Unable to load ${nextBps} bps data (${err.message}).`;
+    dom.loading.classList.remove("hidden");
   }
 }
 
 async function setDataset(nextDs) {
+  const seq = ++state.loadSeq;
+  const targetBps = state.bps;
   state.dataset = nextDs;
   state.zoomRange = null;
   state.activeRegime = "full";
@@ -1447,11 +1545,14 @@ async function setDataset(nextDs) {
   });
 
   try {
-    await ensureDatasetLoaded(nextDs);
+    await ensureDatasetLoaded(nextDs, targetBps);
+    if (seq !== state.loadSeq) return;
     if (state.view === "weights") {
       await ensureWeightsLoaded(nextDs);
+      if (seq !== state.loadSeq) return;
       renderAllocationLegend();
     }
+    dom.loading.classList.add("hidden");
     updateDatasetMetaAndKpis();
     renderRegimePresets();
     renderChips();
@@ -1464,6 +1565,7 @@ async function setDataset(nextDs) {
     }
     requestAnimationFrame(notifyParentHeight);
   } catch (err) {
+    if (seq !== state.loadSeq) return;
     dom.loading.textContent = `Unable to load dataset (${err.message}).`;
     dom.loading.classList.remove("hidden");
   }

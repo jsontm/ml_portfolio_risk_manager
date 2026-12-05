@@ -558,14 +558,16 @@ class AlignedStockDataset:
                     for idx in range(1, len(rf_raw))
                 )
             elif risk_free_mode == "annual_pct":
+                # Use prior-close yield rf_raw[:-1] known when entering holding period (t-1, t].
                 rf_returns = tuple(
                     ((1.0 + v / 100.0) ** (1.0 / float(trading_days)) - 1.0)
                     if (1.0 + v / 100.0) > 0.0
                     else 0.0
-                    for v in rf_raw[1:]
+                    for v in rf_raw[:-1]
                 )
             else:
-                rf_returns = tuple(rf_raw[1:])
+                # Use prior-close known daily cash accrual entering holding period (t-1, t].
+                rf_returns = tuple(rf_raw[:-1])
 
         n_periods = len(return_dates)
         return_matrix = tuple(
