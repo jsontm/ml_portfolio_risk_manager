@@ -257,11 +257,41 @@
           <div id="strategy-chips" class="chip-grid" role="group" aria-label="Toggle strategies"></div>
         </section>
 
-        <!-- Single-strategy selector bar (shown only in Allocation stacked view) -->
+        <!-- Single-strategy selector bar (shown only in Allocation view) -->
         <section id="allocation-controls" class="allocation-controls hidden" aria-label="Allocation strategy selector">
           <div class="allocation-bar">
-            <label for="allocation-select" class="preset-label">Inspect Strategy:</label>
-            <select id="allocation-select" class="alloc-select"></select>
+            <div class="allocation-bar-left">
+              <label for="allocation-select" class="preset-label">Inspect Strategy:</label>
+              <select id="allocation-select" class="alloc-select"></select>
+              <div
+                id="alloc-mode-group"
+                class="control-group control-group-compact alloc-mode-group"
+                role="radiogroup"
+                aria-label="Allocation display mode"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  id="alloc-mode-weights"
+                  class="seg-btn"
+                  data-alloc-mode="weights"
+                  aria-checked="true"
+                >
+                  Weights Timeline
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  id="alloc-mode-euler"
+                  class="seg-btn"
+                  data-alloc-mode="euler"
+                  aria-checked="false"
+                  title="Signed causal 63d-EWMA Capital Weight % vs. Euler Risk Contribution %"
+                >
+                  Risk Budget (Euler)
+                </button>
+              </div>
+            </div>
             <span id="allocation-meta" class="mono-meta">Weekly Top-6 + Other + Cash (10 bps)</span>
           </div>
           <div id="allocation-legend" class="alloc-legend" aria-label="Asset allocation legend"></div>

@@ -1248,3 +1248,269 @@ function drawCanvasLegend(ctx, startX, startY, maxWidth, items) {
   });
   ctx.restore();
 }
+
+export function getEulerColors(theme) {
+  return theme === "light"
+    ? {
+        weight: "#2563eb",
+        riskPos: "#ea580c",
+        riskNeg: "#059669",
+      }
+    : {
+        weight: "#60a5fa",
+        riskPos: "#fb923c",
+        riskNeg: "#34d399",
+      };
+}
+
+/**
+ * Render signed horizontal grouped bar chart comparing causal 63d-EWMA
+ * Capital Weight (%) vs. signed Euler Risk Contribution (%) around a 0% axis.
+ * Preserves negative hedging risk contributions (e.g. TLT in 2020) and guards
+ * 100%-cash zero-variance states.
+ *
+ * Returns hit-testable row geometry array for hover tooltips.
+ */
+export function renderEulerRiskBudget(
+  ctx,
+  width,
+  height,
+  { wData, allocStrategy, regimeId, theme, hoverEulerIdx },
+) {
+  const stratObj =
+    wData && wData.strategies ? wData.strategies[allocStrategy] : null;
+  const rbMap = stratObj ? stratObj.risk_budget : null;
+  const tickers = wData && Array.isArray(wData.tickers) ? wData.tickers : [];
+  const rb =
+    rbMap && regimeId && rbMap[regimeId]
+      ? rbMap[regimeId]
+      : rbMap
+        ? rbMap.full || Object.values(rbMap)[0]
+        : null;
+
+  if (!rb || !tickers.length || !Array.isArray(rb.rc) || !Array.isArray(rb.w)) {
+    ctx.fillStyle = cssVar("--text-muted");
+    ctx.font = `12px ${cssVar("--font-sans")}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      "Causal Euler risk budget not available for this dataset.",
+      width / 2,
+      height / 2,
+    );
+    return [];
+  }
+
+  if (rb.act <= 0) {
+    ctx.fillStyle = cssVar("--text-muted");
+    ctx.font = `12px ${cssVar("--font-sans")}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      "100% Cash in selected regime — zero active portfolio variance.",
+      width / 2,
+      height / 2,
+    );
+    return [];
+  }
+
+  const items = tickers
+    .map((ticker, i) => {
+      const weightPct = (rb.w[i] || 0) / 10.0;
+      const riskPct = (rb.rc[i] || 0) / 10.0;
+      const ratio =
+        weightPct > 0.05 ? riskPct / weightPct : riskPct === 0 ? 0 : null;
+      return {
+        ticker,
+        weightPct,
+        riskPct,
+        ratio,
+        isHedge: riskPct < -0.05,
+      };
+    })
+    .sort((a, b) => b.riskPct - a.riskPct || b.weightPct - a.weightPct);
+
+  const d = items.length;
+  const pad = { top: 22, right: 56, bottom: 30, left: 66 };
+  const plotW = Math.max(80, width - pad.left - pad.right);
+  const plotH = Math.max(80, height - pad.top - pad.bottom);
+
+  const rawMin = Math.min(0, ...items.map((it) => it.riskPct));
+  const rawMax = Math.max(
+    100 / d,
+    ...items.map((it) => Math.max(it.weightPct, it.riskPct)),
+  );
+  const minDomain = rawMin < 0 ? Math.min(-3, rawMin * 1.28) : 0;
+  const maxDomain = Math.max((100 / d) * 1.25, rawMax * 1.14);
+
+  const xTicks = niceTicks(minDomain, maxDomain, 6);
+  const dMin = Math.min(minDomain, xTicks[0]);
+  const dMax = Math.max(maxDomain, xTicks[xTicks.length - 1]);
+  const span = Math.max(1e-6, dMax - dMin);
+
+  const xOf = (pct) => pad.left + ((pct - dMin) / span) * plotW;
+  const xZero = xOf(0);
+
+  const { grid: gridColor, axisText } = gridColors(theme);
+  const colors = getEulerColors(theme);
+
+  // Vertical gridlines & X-axis percent labels
+  ctx.font = `10.5px ${cssVar("--font-mono")}`;
+  ctx.textBaseline = "top";
+  xTicks.forEach((t) => {
+    const x = xOf(t);
+    if (x < pad.left - 2 || x > pad.left + plotW + 2) return;
+    const isZero = Math.abs(t) < 1e-6;
+    ctx.strokeStyle = isZero ? cssVar("--border-strong") : gridColor;
+    ctx.lineWidth = isZero ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, pad.top + plotH);
+    ctx.stroke();
+
+    ctx.fillStyle = isZero ? cssVar("--text-primary") : axisText;
+    ctx.textAlign = "center";
+    const lbl = t > 0 ? `+${Math.round(t)}%` : `${Math.round(t)}%`;
+    ctx.fillText(lbl, x, pad.top + plotH + 8);
+  });
+
+  // Ensure crisp 0% axis even if 0 was not in niceTicks
+  ctx.strokeStyle = cssVar("--border-strong");
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(xZero, pad.top);
+  ctx.lineTo(xZero, pad.top + plotH);
+  ctx.stroke();
+
+  // Dashed equal-risk (1/N) reference line
+  const eqPct = 100.0 / d;
+  const xEq = xOf(eqPct);
+  if (xEq > pad.left + 8 && xEq < pad.left + plotW - 8) {
+    ctx.save();
+    ctx.strokeStyle =
+      theme === "light"
+        ? "rgba(71, 85, 105, 0.45)"
+        : "rgba(148, 163, 184, 0.45)";
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(xEq, pad.top);
+    ctx.lineTo(xEq, pad.top + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = axisText;
+    ctx.font = `10px ${cssVar("--font-mono")}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(`1/N (${eqPct.toFixed(1)}%)`, xEq, pad.top - 4);
+    ctx.restore();
+  }
+
+  // Row geometry: cap max row height so 5-asset datasets look balanced & centered
+  const maxRowH = 42;
+  const rowH = Math.min(maxRowH, plotH / d);
+  const totalRowsH = rowH * d;
+  const startY = pad.top + Math.max(0, (plotH - totalRowsH) * 0.5);
+  const barGap = rowH >= 24 ? 2.5 : 1.5;
+  const barH = Math.max(4.5, Math.min(11, (rowH - 6 - barGap) * 0.5));
+  const groupH = barH * 2 + barGap;
+  const fontSize = rowH >= 22 ? 11 : 10;
+
+  const hitRows = [];
+
+  items.forEach((it, idx) => {
+    const yTop = startY + idx * rowH;
+    const yBottom = yTop + rowH;
+    const yCenter = yTop + rowH * 0.5;
+    const yWBar = yCenter - groupH * 0.5;
+    const yRBar = yWBar + barH + barGap;
+    const isHovered = hoverEulerIdx === idx;
+
+    hitRows.push({
+      ...it,
+      idx,
+      yTop,
+      yBottom,
+      rb,
+    });
+
+    if (isHovered) {
+      ctx.save();
+      ctx.fillStyle =
+        theme === "light"
+          ? "rgba(37, 99, 235, 0.07)"
+          : "rgba(122, 179, 255, 0.10)";
+      ctx.fillRect(pad.left, yTop + 1, plotW, rowH - 2);
+      ctx.restore();
+    }
+
+    // Left ticker label
+    ctx.fillStyle = isHovered
+      ? cssVar("--text-primary")
+      : cssVar("--text-secondary");
+    ctx.font = `${isHovered ? "600" : "500"} ${fontSize}px ${cssVar("--font-mono")}`;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(it.ticker, pad.left - 10, yCenter);
+
+    // 1. Capital Weight bar (always >= 0, extending right of 0%)
+    const wEnd = xOf(it.weightPct);
+    const wLen = Math.max(0, wEnd - xZero);
+    if (wLen > 0.4) {
+      ctx.save();
+      ctx.fillStyle = colors.weight;
+      ctx.globalAlpha = isHovered ? 0.98 : 0.8;
+      ctx.beginPath();
+      ctx.roundRect(xZero, yWBar, wLen, barH, [0, 2.5, 2.5, 0]);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 2. Signed Euler Risk Contribution bar (left of 0% if hedging/negative)
+    const rEnd = xOf(it.riskPct);
+    const rX = Math.min(xZero, rEnd);
+    const rLen = Math.abs(rEnd - xZero);
+    const isNeg = it.riskPct < 0;
+    if (rLen > 0.4) {
+      ctx.save();
+      ctx.fillStyle = isNeg ? colors.riskNeg : colors.riskPos;
+      ctx.globalAlpha = isHovered ? 1.0 : 0.9;
+      ctx.beginPath();
+      ctx.roundRect(
+        rX,
+        yRBar,
+        rLen,
+        barH,
+        isNeg ? [2.5, 0, 0, 2.5] : [0, 2.5, 2.5, 0],
+      );
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Compact numeric Euler RC% callout anchored directly beside the risk bar tip
+    if (rowH >= 18) {
+      const sign = it.riskPct > 0 ? "+" : "";
+      const rcLabel = `${sign}${it.riskPct.toFixed(1)}%`;
+      const rcY = yRBar + barH * 0.5;
+      ctx.save();
+      ctx.font = `${isHovered ? "600" : "500"} ${Math.max(9.5, fontSize - 1)}px ${cssVar("--font-mono")}`;
+      ctx.fillStyle = isNeg
+        ? colors.riskNeg
+        : isHovered
+          ? cssVar("--text-primary")
+          : axisText;
+      ctx.textBaseline = "middle";
+      if (isNeg) {
+        ctx.textAlign = "right";
+        const tx = Math.max(pad.left + 38, rEnd - 5);
+        ctx.fillText(rcLabel, tx, rcY);
+      } else {
+        ctx.textAlign = "left";
+        ctx.fillText(rcLabel, Math.min(width - 44, rEnd + 6), rcY);
+      }
+      ctx.restore();
+    }
+  });
+
+  return hitRows;
+}

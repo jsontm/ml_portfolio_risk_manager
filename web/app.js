@@ -5,10 +5,12 @@
 
 import {
   getAllocBandColor,
+  getEulerColors,
   getStrategyColor,
   renderAllocationStacked,
   renderBlendChart,
   renderBootstrapFanChart,
+  renderEulerRiskBudget,
   renderFrontier,
   renderTimeSeries,
   setupCanvas,
@@ -49,6 +51,7 @@ const state = {
   bps: "10",
   view: "returns",
   returnMode: "wealth", // "wealth" | "eprocess"
+  allocMode: "weights", // "weights" | "euler"
   theme: "dark",
   isEmbed: false,
   activePreset: "featured",
@@ -58,12 +61,14 @@ const state = {
   highlighted: null,
   hoverIndex: null,
   hoverFrontierId: null,
+  hoverEulerIdx: null,
   zoomRange: null, // [startIdx, endIdx]
   dragStartX: null,
   dragCurrentX: null,
   sortKey: "sharpe_ratio",
   sortAsc: false,
   frontierPoints: [],
+  eulerRows: [],
   plotBox: null,
   quantLab: createQuantLabState(),
 };
@@ -92,6 +97,7 @@ const dom = {
   strategyChips: document.getElementById("strategy-chips"),
   allocationControls: document.getElementById("allocation-controls"),
   allocationSelect: document.getElementById("allocation-select"),
+  allocModeGroup: document.getElementById("alloc-mode-group"),
   allocationMeta: document.getElementById("allocation-meta"),
   allocationLegend: document.getElementById("allocation-legend"),
   quantLabControls: document.getElementById("quant-lab-controls"),
@@ -287,12 +293,18 @@ function renderRegimePresets() {
     state.view === "returns" ||
     state.view === "drawdown" ||
     state.view === "rolling_sharpe" ||
-    state.view === "quant_lab";
+    state.view === "quant_lab" ||
+    (state.view === "weights" && state.allocMode === "euler");
   if (!ds || !supportsRegimes || !Array.isArray(ds.regime_presets)) {
     dom.regimePresets.classList.add("hidden");
     return;
   }
   dom.regimePresets.classList.remove("hidden");
+
+  const activeReg =
+    state.view === "weights" && state.allocMode === "euler"
+      ? state.activeRegime || "full"
+      : state.activeRegime;
 
   ds.regime_presets.forEach((preset) => {
     if (
@@ -304,7 +316,7 @@ function renderRegimePresets() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `regime-btn${
-      state.activeRegime === preset.id ? " is-active" : ""
+      activeReg === preset.id ? " is-active" : ""
     }`;
     btn.textContent = preset.label;
     btn.addEventListener("click", () => applyRegimePreset(preset));
@@ -337,7 +349,7 @@ function applyRegimePreset(preset) {
     }
     if (eIdx - sIdx >= 10) {
       state.zoomRange = [sIdx, eIdx];
-      dom.resetZoomBtn.classList.remove("hidden");
+      dom.resetZoomBtn.classList.toggle("hidden", state.view === "weights");
     } else {
       state.zoomRange = null;
       dom.resetZoomBtn.classList.add("hidden");
@@ -347,6 +359,9 @@ function applyRegimePreset(preset) {
   renderRegimePresets();
   if (state.view === "quant_lab") {
     renderQuantLab(false);
+  } else if (state.view === "weights") {
+    renderAllocationLegend();
+    renderChart();
   } else {
     renderChart();
   }
@@ -467,11 +482,65 @@ function renderChips() {
   });
 }
 
+function getActiveEulerRegimeId() {
+  return state.activeRegime || "full";
+}
+
 function renderAllocationLegend() {
   const wData = state.weightsCache.get(state.dataset);
   dom.allocationLegend.innerHTML = "";
   if (!wData || !wData.strategies[state.allocStrategy]) return;
   const obj = wData.strategies[state.allocStrategy];
+
+  if (state.allocMode === "euler") {
+    const rbMap = obj.risk_budget || null;
+    const regId = getActiveEulerRegimeId();
+    const rb =
+      rbMap && rbMap[regId]
+        ? rbMap[regId]
+        : rbMap
+          ? rbMap.full || Object.values(rbMap)[0]
+          : null;
+    if (dom.allocationMeta) {
+      if (!rb) {
+        dom.allocationMeta.textContent = "Causal 63d-EWMA Euler Risk Budget";
+      } else if (rb.act <= 0) {
+        dom.allocationMeta.textContent =
+          "Causal 63d-EWMA · 100% Cash (Zero Active Risk)";
+      } else {
+        dom.allocationMeta.textContent = `Causal 63d-EWMA · DR ${rb.dr.toFixed(
+          2,
+        )}× · Invested ${rb.act.toFixed(0)}% · Cash ${rb.cash.toFixed(1)}%`;
+      }
+    }
+
+    const colors = getEulerColors(state.theme);
+    [
+      { label: "Capital Weight %", color: colors.weight },
+      { label: "Euler Risk Contrib % (+)", color: colors.riskPos },
+      { label: "Hedging Risk % (−)", color: colors.riskNeg },
+    ].forEach(({ label, color }) => {
+      const item = document.createElement("span");
+      item.className = "alloc-legend-item";
+      const sw = document.createElement("span");
+      sw.className = "chip-swatch";
+      sw.style.backgroundColor = color;
+      const txt = document.createElement("span");
+      txt.textContent = label;
+      item.appendChild(sw);
+      item.appendChild(txt);
+      dom.allocationLegend.appendChild(item);
+    });
+    const note = document.createElement("span");
+    note.className = "alloc-legend-note";
+    note.textContent = "Σ Weight = 100% · Σ Euler RC = 100%";
+    dom.allocationLegend.appendChild(note);
+    return;
+  }
+
+  if (dom.allocationMeta) {
+    dom.allocationMeta.textContent = `Weekly Top-6 + Other + Cash (${wData.cost_bps} bps)`;
+  }
   obj.labels.forEach((lbl, idx) => {
     const item = document.createElement("span");
     item.className = "alloc-legend-item";
@@ -608,12 +677,24 @@ function renderChart() {
       hoverFrontierId: state.hoverFrontierId,
     });
   } else if (state.view === "weights") {
-    state.plotBox = renderAllocationStacked(ctx, width, height, {
-      wData: state.weightsCache.get(state.dataset),
-      allocStrategy: state.allocStrategy,
-      theme: state.theme,
-      hoverIndex: state.hoverIndex,
-    });
+    if (state.allocMode === "euler") {
+      state.plotBox = null;
+      state.eulerRows = renderEulerRiskBudget(ctx, width, height, {
+        wData: state.weightsCache.get(state.dataset),
+        allocStrategy: state.allocStrategy,
+        regimeId: getActiveEulerRegimeId(),
+        theme: state.theme,
+        hoverEulerIdx: state.hoverEulerIdx,
+      });
+    } else {
+      state.eulerRows = [];
+      state.plotBox = renderAllocationStacked(ctx, width, height, {
+        wData: state.weightsCache.get(state.dataset),
+        allocStrategy: state.allocStrategy,
+        theme: state.theme,
+        hoverIndex: state.hoverIndex,
+      });
+    }
   } else if (state.view === "quant_lab") {
     if (state.quantLab.subMode === "blend") {
       state.plotBox = renderBlendChart(ctx, width, height, {
@@ -811,6 +892,43 @@ function updateAllocationTooltip(clientX, clientY) {
   positionTooltip(clientX, clientY);
 }
 
+function updateEulerTooltip(row, clientX, clientY) {
+  if (!row) {
+    dom.tooltip.classList.add("hidden");
+    return;
+  }
+  const ds = getCurrentDataset();
+  const regId = getActiveEulerRegimeId();
+  const regObj =
+    ds && Array.isArray(ds.regime_presets)
+      ? ds.regime_presets.find((r) => r.id === regId)
+      : null;
+  const regLabel = regObj ? regObj.label : "Full";
+  const sign = row.riskPct > 0 ? "+" : "";
+  const ratioStr = row.isHedge
+    ? "Hedge (−)"
+    : row.ratio !== null
+      ? `${row.ratio.toFixed(2)}×`
+      : "n/a";
+  const rcClass = row.isHedge ? " val-pos" : "";
+
+  dom.tooltip.innerHTML = `
+    <div class="tooltip-header">
+      <span>${row.ticker}</span>
+      <span class="tooltip-sub">Euler Risk (${regLabel})</span>
+    </div>
+    <div class="tooltip-list">
+      <div class="tooltip-row"><span class="tooltip-name">Capital Weight</span><span class="tooltip-val">${row.weightPct.toFixed(1)}%</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Euler Risk Contrib</span><span class="tooltip-val${rcClass}">${sign}${row.riskPct.toFixed(1)}%</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Risk / Weight</span><span class="tooltip-val${rcClass}">${ratioStr}</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Diversification Ratio</span><span class="tooltip-val">${row.rb.dr.toFixed(2)}×</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Active / Cash</span><span class="tooltip-val">${row.rb.act.toFixed(0)}% / ${row.rb.cash.toFixed(1)}%</span></div>
+    </div>
+  `;
+  dom.tooltip.classList.remove("hidden");
+  positionTooltip(clientX, clientY);
+}
+
 function updateFrontierTooltip(point, clientX, clientY) {
   if (!point) {
     dom.tooltip.classList.add("hidden");
@@ -896,10 +1014,36 @@ function setReturnMode(nextMode) {
   renderChart();
 }
 
+function setAllocMode(nextMode) {
+  state.allocMode = nextMode === "euler" ? "euler" : "weights";
+  state.hoverIndex = null;
+  state.hoverEulerIdx = null;
+  dom.tooltip.classList.add("hidden");
+  if (dom.allocModeGroup) {
+    dom.allocModeGroup.querySelectorAll("[data-alloc-mode]").forEach((btn) => {
+      btn.setAttribute(
+        "aria-checked",
+        String(btn.getAttribute("data-alloc-mode") === state.allocMode),
+      );
+    });
+  }
+  if (state.view === "weights") {
+    dom.interactionHint.textContent =
+      state.allocMode === "euler"
+        ? "Hover asset bars for causal Weight vs. signed Euler RC"
+        : "Hover timeline to inspect weekly weights";
+    renderRegimePresets();
+    renderAllocationLegend();
+    renderChart();
+    requestAnimationFrame(notifyParentHeight);
+  }
+}
+
 async function setView(nextView) {
   state.view = nextView;
   state.hoverIndex = null;
   state.hoverFrontierId = null;
+  state.hoverEulerIdx = null;
   dom.tooltip.classList.add("hidden");
 
   document.querySelectorAll("[data-view]").forEach((btn) => {
@@ -934,7 +1078,9 @@ async function setView(nextView) {
   dom.interactionHint.textContent = isTable
     ? "Click any column header to sort · Hover E-Val for q(eBH)"
     : isWeights
-      ? "Hover timeline to inspect weekly weights"
+      ? state.allocMode === "euler"
+        ? "Hover asset bars for causal Weight vs. signed Euler RC"
+        : "Hover timeline to inspect weekly weights"
       : isQuantLab
         ? "Adjust sliders or block length · Regime presets apply live"
         : isTimeSeries
@@ -966,6 +1112,7 @@ function setBps(nextBps) {
   state.bps = nextBps;
   state.hoverIndex = null;
   state.hoverFrontierId = null;
+  state.hoverEulerIdx = null;
   state.quantLab.bootCacheKey = null;
   dom.tooltip.classList.add("hidden");
 
@@ -992,6 +1139,7 @@ async function setDataset(nextDs) {
   state.activeRegime = "full";
   state.hoverIndex = null;
   state.hoverFrontierId = null;
+  state.hoverEulerIdx = null;
   state.quantLab.bootCacheKey = null;
   dom.tooltip.classList.add("hidden");
   dom.resetZoomBtn.classList.add("hidden");
@@ -1039,6 +1187,14 @@ function bindEvents() {
     });
   });
 
+  if (dom.allocModeGroup) {
+    dom.allocModeGroup.querySelectorAll("[data-alloc-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setAllocMode(btn.getAttribute("data-alloc-mode"));
+      });
+    });
+  }
+
   document.querySelectorAll(".preset-btn[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const preset = btn.getAttribute("data-preset");
@@ -1053,6 +1209,7 @@ function bindEvents() {
 
   dom.allocationSelect.addEventListener("change", () => {
     state.allocStrategy = dom.allocationSelect.value;
+    state.hoverEulerIdx = null;
     renderAllocationLegend();
     renderChart();
   });
@@ -1113,6 +1270,18 @@ function bindEvents() {
         renderChart();
       }
       updateFrontierTooltip(best, evt.clientX, evt.clientY);
+      return;
+    }
+
+    if (state.view === "weights" && state.allocMode === "euler") {
+      const hit =
+        state.eulerRows.find((r) => y >= r.yTop && y <= r.yBottom) || null;
+      const nextIdx = hit ? hit.idx : null;
+      if (nextIdx !== state.hoverEulerIdx) {
+        state.hoverEulerIdx = nextIdx;
+        renderChart();
+      }
+      updateEulerTooltip(hit, evt.clientX, evt.clientY);
       return;
     }
 
@@ -1201,6 +1370,7 @@ function bindEvents() {
     if (state.dragStartX !== null) return;
     state.hoverIndex = null;
     state.hoverFrontierId = null;
+    state.hoverEulerIdx = null;
     dom.tooltip.classList.add("hidden");
     renderChart();
   });
