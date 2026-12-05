@@ -312,7 +312,7 @@ class InverseVolatilityPortfolio(OnlineERCPortfolio):
 
     Equivalent to :class:`OnlineERCPortfolio` with full diagonal shrinkage
     (``shrinkage=1.0``), allocating ``w_i proportional to 1 / sigma_{t,i}``.
-    Provided as a library/ablation baseline (not registered in the 27-strategy default suite).
+    Provided as a library/ablation baseline (not registered in the 28-strategy default suite).
     """
 
     def __init__(

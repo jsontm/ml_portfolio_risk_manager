@@ -349,6 +349,14 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": True,
         "dashed": False,
     },
+    "online_schur": {
+        "label": "Online Schur Allocation (Ward)",
+        "short_label": "Online Schur",
+        "family": "Risk Parity",
+        "csv_template": "online_schur_{ds}_stocks.csv",
+        "featured": False,
+        "dashed": False,
+    },
     "adahedge_meta": {
         "label": "AdaHedge Meta-Allocator",
         "short_label": "AdaHedge Meta",
@@ -481,6 +489,7 @@ WEB_PRESETS: dict[str, list[str]] = {
     "risk": [
         "equal_weight",
         "online_erc",
+        "online_schur",
         "exponentiated_gradient",
         "risk_managed_eg",
         "risk_managed_ftrl_entropic",
