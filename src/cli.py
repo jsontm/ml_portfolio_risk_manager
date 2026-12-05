@@ -5,15 +5,23 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from src.model.portfolio_oco import PortfolioStrategy
+from src.reporting.capacity import (
+    DEFAULT_CAPACITY_STRATEGIES,
+    format_capacity_report,
+    run_capacity_sweep,
+)
 from src.reporting.main_report import (
     DATASETS,
     DEFAULT_OUTPUT_DIR,
     MODERN_REGIMES_KEY,
     available_datasets,
+    build_default_strategies,
+    load_named_dataset,
     run_benchmark_suite,
 )
 from src.reporting.metrics import CostModel
@@ -96,6 +104,31 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--pbo-report",
+        action="store_true",
+        help=(
+            "Compute Combinatorially Symmetric Cross-Validation (CSCV) Probability of "
+            "Backtest Overfitting (PBO) and guarded MinBTL per dataset."
+        ),
+    )
+    parser.add_argument(
+        "--capacity-report",
+        action="store_true",
+        help=(
+            "Run a nonlinear microstructure capacity curve sweep across AUM/ADV participation "
+            "(0.1%%..10%%) and execution lag (0d vs 1d) with >10%% ADV liquidity warnings."
+        ),
+    )
+    parser.add_argument(
+        "--capacity-strategies",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated strategy keys for --capacity-report, or 'all' "
+            "(default: 10 representative low-to-high turnover strategies)."
+        ),
+    )
+    parser.add_argument(
         "--mc-trials",
         type=int,
         default=500,
@@ -160,6 +193,33 @@ def _format_num(value: float | None, decimals: int = 2) -> str:
     return f"{value:{6}.{decimals}f}"
 
 
+def _format_pbo_section(ds_name: str, pbo_report: dict[str, Any]) -> str:
+    cscv = pbo_report.get("cscv")
+    if cscv is None:
+        reason = pbo_report.get("skipped_reason", "unavailable")
+        return f"--- CSCV PBO ({ds_name}): skipped ({reason}) ---"
+    min_btl = pbo_report.get("min_btl") or {}
+    raw_k = min_btl.get("min_btl_years_raw_k")
+    neff_y = min_btl.get("min_btl_years_neff")
+    obs_y = min_btl.get("observed_years")
+    raw_str = f"{raw_k:.2f}y" if isinstance(raw_k, (int, float)) else "n/a"
+    neff_str = f"{neff_y:.2f}y" if isinstance(neff_y, (int, float)) else "n/a (N_eff<2)"
+    obs_str = f"{obs_y:.2f}y" if isinstance(obs_y, (int, float)) else "n/a"
+    winners = cscv.get("top_is_winners") or []
+    top_w = ", ".join(f"{w['strategy']} ({w['share'] * 100:.0f}%)" for w in winners[:3])
+    return "\n".join(
+        [
+            f"--- CSCV PBO & MinBTL ({ds_name}, S={cscv['n_blocks']}, "
+            f"{cscv['n_splits']} splits, K={cscv['n_strategies']}, n={cscv['n_obs']}d) ---",
+            f"  PBO={cscv['pbo'] * 100:.1f}% | mean_logit={cscv['mean_logit']:+.3f} | "
+            f"IS/OOS rank_corr={cscv['is_oos_rank_corr']:+.3f} | "
+            f"MinBTL(K)={raw_str} vs obs={obs_str} | MinBTL(N_eff)={neff_str}",
+            f"  Top IS Winners: {top_w or 'n/a'}",
+            f"  Note: {cscv['caveat']}",
+        ]
+    )
+
+
 def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) -> str:
     lines: list[str] = []
     for ds_name, ds_data in summary["datasets"].items():
@@ -202,6 +262,8 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
                 f"{_format_num(strat.get('ebh_q_value_vs_ew'), 3):>7} "
                 f"{_format_num(strat['mc_random_p_value'], 3):>7}"
             )
+        if ds_data.get("pbo_report") is not None:
+            lines.append(_format_pbo_section(ds_name, ds_data["pbo_report"]))
         lines.append("")
     if output_dir is not None:
         lines.append(f"Summary JSON written to: {output_dir / 'summary_report.json'}")
@@ -232,6 +294,43 @@ def _build_cost_model(args: argparse.Namespace, linear_bps: float) -> CostModel 
         impact_vol_mult=args.impact_vol_mult,
         aum_to_adv=args.aum_to_adv,
     )
+
+
+def _build_capacity_factories(
+    *,
+    seed: int,
+    base_cost_bps: float,
+    suite: str,
+    selected_raw: str | None,
+) -> list[tuple[str, Callable[[], PortfolioStrategy]]]:
+    suite_lit: Literal["all", "legacy"] = "legacy" if suite == "legacy" else "all"
+    probe = build_default_strategies(seed=seed, cost_bps=base_cost_bps, suite=suite_lit)
+    available_keys = [key for key, _ in probe]
+    if selected_raw is None:
+        chosen = [k for k in DEFAULT_CAPACITY_STRATEGIES if k in available_keys]
+    elif selected_raw.strip().lower() == "all":
+        chosen = available_keys
+    else:
+        requested = [s.strip() for s in selected_raw.split(",") if s.strip()]
+        unknown = [k for k in requested if k not in available_keys]
+        if unknown:
+            raise ValueError(
+                f"Unknown --capacity-strategies keys {unknown!r}; available: {available_keys}."
+            )
+        chosen = requested
+
+    factories: list[tuple[str, Callable[[], PortfolioStrategy]]] = []
+    for target_key in chosen:
+        def _make_factory(k: str = target_key) -> PortfolioStrategy:
+            for key, strat in build_default_strategies(
+                seed=seed, cost_bps=base_cost_bps, suite=suite_lit
+            ):
+                if key == k:
+                    return strat
+            raise KeyError(k)
+
+        factories.append((target_key, _make_factory))
+    return factories
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -289,6 +388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_dir=sub_dir,
                 max_entries=args.max_entries,
                 write_outputs=not args.no_write,
+                include_pbo=args.pbo_report,
             )
             sweep_payload["runs"][f"{bps:g}"] = run_summary
             if not args.emit_json:
@@ -312,12 +412,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir,
         max_entries=args.max_entries,
         write_outputs=not args.no_write,
+        include_pbo=args.pbo_report,
     )
+
+    cap_tables: list[str] = []
+    if args.capacity_report:
+        cap_base_bps = args.cost_bps if args.cost_bps > 0.0 else 5.0
+        cap_spread = args.spread_vol_mult if args.spread_vol_mult > 0.0 else 0.25
+        cap_impact = args.impact_vol_mult if args.impact_vol_mult > 0.0 else 0.5
+        try:
+            factories = _build_capacity_factories(
+                seed=args.seed,
+                base_cost_bps=cap_base_bps,
+                suite=args.suite,
+                selected_raw=args.capacity_strategies,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        cap_reports: dict[str, Any] = {}
+        for ds_name in dataset_names:
+            ds = load_named_dataset(
+                ds_name,
+                data_dir=args.data_dir,
+                modern_etfs_csv=args.modern_etfs_csv,
+                max_entries=args.max_entries,
+            )
+            if args.include_cash_asset:
+                ds = ds.with_cash_asset()
+            rep = run_capacity_sweep(
+                ds,
+                factories,
+                dataset_name=ds_name,
+                base_cost_bps=cap_base_bps,
+                spread_vol_mult=cap_spread,
+                impact_vol_mult=cap_impact,
+            )
+            cap_reports[ds_name] = rep.to_dict()
+            cap_tables.append(format_capacity_report(rep))
+        summary["capacity_reports"] = cap_reports
 
     if args.emit_json:
         print(json.dumps(summary, indent=2))
     else:
         print(_format_table(summary, output_dir=None if args.no_write else args.output_dir))
+        for tbl in cap_tables:
+            print(tbl)
 
     return 0
 

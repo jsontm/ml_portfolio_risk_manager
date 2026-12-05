@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +48,39 @@ DEFAULT_ETFS: tuple[str, ...] = (
     "DBC",
     "VNQ",
 )
+ETF_UNIVERSES: dict[str, tuple[str, ...]] = {
+    "core_9": DEFAULT_ETFS,
+    "sector_11": (
+        "XLK",
+        "XLF",
+        "XLV",
+        "XLE",
+        "XLI",
+        "XLY",
+        "XLP",
+        "XLU",
+        "XLB",
+        "XLRE",
+        "XLC",
+    ),
+    "global_macro_15": (
+        "SPY",
+        "QQQ",
+        "IWM",
+        "EFA",
+        "EEM",
+        "TLT",
+        "IEF",
+        "SHY",
+        "LQD",
+        "HYG",
+        "GLD",
+        "SLV",
+        "DBC",
+        "VNQ",
+        "UUP",
+    ),
+}
 DEFAULT_OUTPUT_CSV: Path = REPO_ROOT / "src" / "data" / "CSV" / "modern_regimes_etfs.csv"
 YAHOO_CHART_HOSTS: tuple[str, ...] = (
     "query1.finance.yahoo.com",
@@ -56,6 +90,28 @@ STOOQ_CSV_TEMPLATE = "https://stooq.com/q/d/l/?s={symbol}.us&i=d"
 FRED_DTB3_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
 YAHOO_TBILL_SYMBOL = "^IRX"
 DEFAULT_USER_AGENT = "Mozilla/5.0"
+DATE_CLIP_WARNING_DAYS = 14
+
+
+def resolve_universe_output_path(
+    universe: str,
+    explicit_output: Path | None = None,
+) -> Path:
+    """Resolve non-colliding output CSV path for a named ETF research universe.
+
+    ``core_9`` writes to ``src/data/CSV/modern_regimes_etfs.csv``; non-core research
+    universes (``sector_11``, ``global_macro_15``) default to
+    ``src/data/CSV/research_<universe>_etfs.csv`` so they never clobber the core web
+    explorer dataset unless ``--output`` is explicitly overridden.
+    """
+    if universe not in ETF_UNIVERSES:
+        valid = sorted(ETF_UNIVERSES.keys())
+        raise ValueError(f"Unknown universe {universe!r}; expected one of {valid}.")
+    if explicit_output is not None:
+        return explicit_output
+    if universe == "core_9":
+        return DEFAULT_OUTPUT_CSV
+    return REPO_ROOT / "src" / "data" / "CSV" / f"research_{universe}_etfs.csv"
 
 
 def _download_text(
@@ -449,6 +505,23 @@ def fetch_and_write_modern_etfs(
             f"Too few common trading dates ({len(common_dates)}) across {clean_tickers}."
         )
 
+    req_start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    first_common_dt = datetime.strptime(common_dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    clipped_days = (first_common_dt - req_start_dt).days
+    if clipped_days > DATE_CLIP_WARNING_DAYS:
+        bottlenecks = [
+            f"{t} (starts {min(series_by_ticker[t].keys())})"
+            for t in clean_tickers
+            if min(series_by_ticker[t].keys()) >= common_dates[0]
+        ]
+        msg = (
+            f"Calendar intersection clipped start date by {clipped_days} days "
+            f"({start_date} -> {common_dates[0]}); bottleneck ticker(s): "
+            f"{', '.join(bottlenecks) if bottlenecks else 'unknown'}."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        print(f"Warning: {msg}", file=sys.stderr)
+
     rf_by_date: dict[str, float] = {}
     rf_label = "none"
     if include_fred_rf:
@@ -507,6 +580,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Fetch 2019-2026 liquid cross-asset ETF CSV + 3M T-bill yields."
     )
     parser.add_argument(
+        "--universe",
+        choices=sorted(ETF_UNIVERSES.keys()),
+        default="core_9",
+        help=(
+            "Named ETF research universe preset: 'core_9' (default -> modern_regimes_etfs.csv), "
+            "'sector_11' (11 SPDR sectors -> research_sector_11_etfs.csv), or "
+            "'global_macro_15' (15 global macro ETFs -> research_global_macro_15_etfs.csv)."
+        ),
+    )
+    parser.add_argument(
         "--source",
         choices=["yahoo", "stooq"],
         default="yahoo",
@@ -520,16 +603,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--tickers",
-        default=",".join(DEFAULT_ETFS),
-        help="Comma-separated U.S. ETF tickers (default: 9 liquid cross-asset ETFs).",
+        default=None,
+        help="Optional comma-separated U.S. ETF tickers overriding --universe.",
     )
     parser.add_argument("--start-date", default="2019-01-01", help="Earliest ISO date to retain.")
     parser.add_argument("--end-date", default=None, help="Optional latest ISO date to retain.")
     parser.add_argument(
         "--output",
         type=Path,
-        default=DEFAULT_OUTPUT_CSV,
-        help=f"Output CSV path (default: {DEFAULT_OUTPUT_CSV}).",
+        default=None,
+        help=(
+            "Optional output CSV path (default: modern_regimes_etfs.csv for core_9, "
+            "or src/data/CSV/research_<universe>_etfs.csv for non-core universes)."
+        ),
     )
     parser.add_argument(
         "--no-rf",
@@ -543,12 +629,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Polite delay in seconds between ticker requests (default: 0.35).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+    tickers = (
+        [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+        if args.tickers is not None
+        else list(ETF_UNIVERSES[args.universe])
+    )
+    output_path = resolve_universe_output_path(args.universe, args.output)
     fetch_and_write_modern_etfs(
         tickers=tickers,
         start_date=args.start_date,
         end_date=args.end_date,
-        output_path=args.output,
+        output_path=output_path,
         include_fred_rf=not args.no_rf,
         source=args.source,
         rf_source=args.rf_source,
