@@ -1514,3 +1514,561 @@ export function renderEulerRiskBudget(
 
   return hitRows;
 }
+
+function lerpChannel(a, b, t) {
+  return Math.round(a + (b - a) * t);
+}
+
+function corrCellColor(rho, theme) {
+  const clamped = Math.max(-1, Math.min(1, Number.isFinite(rho) ? rho : 0));
+  const negRgb = theme === "light" ? [37, 99, 235] : [59, 130, 246];
+  const zeroRgb = theme === "light" ? [241, 245, 249] : [26, 33, 47];
+  const posRgb = theme === "light" ? [220, 38, 38] : [224, 82, 82];
+
+  let r;
+  let g;
+  let b;
+  if (clamped >= 0) {
+    r = lerpChannel(zeroRgb[0], posRgb[0], clamped);
+    g = lerpChannel(zeroRgb[1], posRgb[1], clamped);
+    b = lerpChannel(zeroRgb[2], posRgb[2], clamped);
+  } else {
+    const t = -clamped;
+    r = lerpChannel(zeroRgb[0], negRgb[0], t);
+    g = lerpChannel(zeroRgb[1], negRgb[1], t);
+    b = lerpChannel(zeroRgb[2], negRgb[2], t);
+  }
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  return {
+    fill: `rgb(${r}, ${g}, ${b})`,
+    textColor: lum > 142 ? "#0f172a" : "#f8fafc",
+  };
+}
+
+function truncateLabel(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let out = text;
+  while (out.length > 3 && ctx.measureText(`${out}…`).width > maxW) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+/**
+ * Render Quant Lab Sub-Mode C: Split Canvas2D view featuring:
+ *   - Left (52%): Ward-clustered strategy return correlation heatmap
+ *   - Right (48%): Zero-centered CSCV PBO logit histogram (S=10, 252 splits)
+ *
+ * Returns hit-testable `{ heatmap, histBars }` geometry for hover tooltips.
+ */
+export function renderCorrAndPbo(
+  ctx,
+  width,
+  height,
+  { corrData, pboData, theme, hoverHeatmapCell, hoverHistBin },
+) {
+  const splitX = Math.round(width * 0.52);
+  const { grid: gridColor, axisText } = gridColors(theme);
+  const fontMono = cssVar("--font-mono");
+  const fontSans = cssVar("--font-sans");
+  const textPrimary = cssVar("--text-primary");
+  const textSecondary = cssVar("--text-secondary");
+  const textMuted = cssVar("--text-muted");
+  const borderSubtle = cssVar("--border-subtle");
+  const borderStrong = cssVar("--border-strong");
+  const posColor = cssVar("--positive");
+  const negColor = cssVar("--negative");
+  const accentColor = cssVar("--accent");
+
+  // Vertical divider between Heatmap (left) and CSCV Histogram (right)
+  ctx.save();
+  ctx.strokeStyle = borderSubtle;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(splitX, 12);
+  ctx.lineTo(splitX, height - 12);
+  ctx.stroke();
+  ctx.restore();
+
+  let heatmapHit = null;
+  const histBars = [];
+
+  // =========================================================================
+  // LEFT PANEL: Ward-Clustered Correlation Heatmap
+  // =========================================================================
+  if (corrData && corrData.ids && corrData.ids.length >= 2) {
+    const { ids, labels, matrix, meanOffDiag } = corrData;
+    const m = ids.length;
+    const dense = m > 12;
+
+    // Panel header
+    ctx.save();
+    ctx.font = `600 11.5px ${fontSans}`;
+    ctx.fillStyle = textPrimary;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`Ward-Clustered Correlation (${m}×${m})`, 14, 16);
+
+    ctx.font = `500 10px ${fontMono}`;
+    ctx.fillStyle = textMuted;
+    ctx.textAlign = "right";
+    const signMean = meanOffDiag >= 0 ? "+" : "";
+    ctx.fillText(`Mean ρ ${signMean}${meanOffDiag.toFixed(2)}`, splitX - 14, 16);
+    ctx.restore();
+
+    const rowLabelW = dense ? 92 : 94;
+    const colHeaderH = dense ? 22 : 56;
+    const colorbarSpace = 48;
+    const topOffset = 28 + colHeaderH;
+    const bottomPad = 14;
+    const availH = Math.max(80, height - topOffset - bottomPad);
+    const availW = Math.max(80, splitX - 14 - rowLabelW - colorbarSpace - 8);
+    const gridSize = Math.floor(Math.min(availH, availW));
+    const cellSize = gridSize / m;
+
+    const totalBlockW = rowLabelW + gridSize + colorbarSpace;
+    const blockLeft = Math.max(
+      8,
+      Math.round((splitX - 8 - totalBlockW) * 0.5),
+    );
+    const gridX = blockLeft + rowLabelW;
+    const gridY = topOffset + Math.round((availH - gridSize) * 0.5);
+
+    heatmapHit = {
+      x: gridX,
+      y: gridY,
+      size: gridSize,
+      cellSize,
+      m,
+      ids,
+      labels,
+      matrix,
+    };
+
+    // Draw cells
+    const showCellText = !dense && cellSize >= 21;
+    const cellFontSize = cellSize >= 29 ? 9.5 : 8.5;
+    for (let r = 0; r < m; r += 1) {
+      const yCell = gridY + r * cellSize;
+      for (let c = 0; c < m; c += 1) {
+        const xCell = gridX + c * cellSize;
+        const rho = matrix[r][c];
+        const { fill, textColor } = corrCellColor(rho, theme);
+        ctx.fillStyle = fill;
+        ctx.fillRect(
+          xCell,
+          yCell,
+          Math.ceil(cellSize + 0.35),
+          Math.ceil(cellSize + 0.35),
+        );
+
+        if (showCellText) {
+          ctx.fillStyle = textColor;
+          ctx.font = `${r === c ? "600" : "500"} ${cellFontSize}px ${fontMono}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const txt =
+            r === c
+              ? "1.0"
+              : rho
+                  .toFixed(2)
+                  .replace(/^0\./, ".")
+                  .replace(/^-0\./, "-.");
+          ctx.fillText(txt, xCell + cellSize * 0.5, yCell + cellSize * 0.5 + 0.5);
+        }
+      }
+    }
+
+    // Subtle cell separators for non-dense grids + outer crisp frame
+    ctx.save();
+    if (!dense) {
+      ctx.strokeStyle =
+        theme === "light"
+          ? "rgba(255, 255, 255, 0.55)"
+          : "rgba(9, 11, 16, 0.45)";
+      ctx.lineWidth = 0.8;
+      for (let i = 1; i < m; i += 1) {
+        const px = Math.round(gridX + i * cellSize) + 0.5;
+        const py = Math.round(gridY + i * cellSize) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(px, gridY);
+        ctx.lineTo(px, gridY + gridSize);
+        ctx.moveTo(gridX, py);
+        ctx.lineTo(gridX + gridSize, py);
+        ctx.stroke();
+      }
+    }
+    ctx.strokeStyle = borderStrong;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(gridX + 0.5, gridY + 0.5, gridSize - 1, gridSize - 1);
+    ctx.restore();
+
+    // Hover crosshair along row & column
+    const hovR = hoverHeatmapCell ? hoverHeatmapCell.r : -1;
+    const hovC = hoverHeatmapCell ? hoverHeatmapCell.c : -1;
+    if (hovR >= 0 && hovR < m && hovC >= 0 && hovC < m) {
+      ctx.save();
+      ctx.strokeStyle =
+        theme === "light" ? "rgba(15, 23, 42, 0.55)" : "rgba(248, 250, 252, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(gridX, gridY + hovR * cellSize, gridSize, cellSize);
+      ctx.strokeRect(gridX + hovC * cellSize, gridY, cellSize, gridSize);
+
+      ctx.strokeStyle = theme === "light" ? "#0f172a" : "#ffffff";
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(
+        gridX + hovC * cellSize + 0.5,
+        gridY + hovR * cellSize + 0.5,
+        Math.max(2, cellSize - 1),
+        Math.max(2, cellSize - 1),
+      );
+      ctx.restore();
+    }
+
+    // Row labels (left of matrix)
+    ctx.save();
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    const rowFontSize = dense ? 8 : Math.min(10.5, Math.max(9, cellSize * 0.36));
+    for (let r = 0; r < m; r += 1) {
+      const isHovRow = r === hovR;
+      if (dense && !isHovRow && r % 2 === 1) continue;
+      if (dense && hovR >= 0 && !isHovRow && Math.abs(r - hovR) <= 1) continue;
+      const yMid = gridY + (r + 0.5) * cellSize;
+      ctx.font = `${isHovRow ? "600" : "500"} ${isHovRow && dense ? 9 : rowFontSize}px ${fontMono}`;
+      ctx.fillStyle = isHovRow ? textPrimary : dense ? textMuted : textSecondary;
+      const lbl = truncateLabel(ctx, labels[r], rowLabelW - 8);
+      ctx.fillText(lbl, gridX - 6, yMid);
+    }
+    ctx.restore();
+
+    // Column labels (above matrix)
+    ctx.save();
+    if (!dense) {
+      const colFontSize = Math.min(10, Math.max(8.5, cellSize * 0.34));
+      for (let c = 0; c < m; c += 1) {
+        const isHovCol = c === hovC;
+        const xMid = gridX + (c + 0.5) * cellSize;
+        ctx.save();
+        ctx.translate(xMid, gridY - 6);
+        ctx.rotate(-Math.PI / 4.8);
+        ctx.font = `${isHovCol ? "600" : "500"} ${colFontSize}px ${fontMono}`;
+        ctx.fillStyle = isHovCol ? textPrimary : textSecondary;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        const lbl = truncateLabel(ctx, labels[c], 72);
+        ctx.fillText(lbl, 0, 0);
+        ctx.restore();
+      }
+    } else {
+      // Dense 28×28 mode: crisp hover pair status above grid
+      ctx.font = `500 9.5px ${fontMono}`;
+      ctx.textBaseline = "middle";
+      if (hovR >= 0 && hovC >= 0) {
+        const rho = matrix[hovR][hovC];
+        const sign = rho >= 0 ? "+" : "";
+        ctx.fillStyle = textPrimary;
+        ctx.textAlign = "center";
+        const pairTxt = `${labels[hovR]} × ${labels[hovC]}: ρ = ${sign}${rho.toFixed(2)}`;
+        ctx.fillText(
+          truncateLabel(ctx, pairTxt, gridSize + 40),
+          gridX + gridSize * 0.5,
+          gridY - 10,
+        );
+      } else {
+        ctx.fillStyle = textMuted;
+        ctx.textAlign = "center";
+        ctx.fillText(
+          "Hover any cell for crosshair & exact pairwise ρ",
+          gridX + gridSize * 0.5,
+          gridY - 10,
+        );
+      }
+    }
+    ctx.restore();
+
+    // Vertical diverging colorbar to the right of the square matrix
+    const cbX = gridX + gridSize + 10;
+    const cbW = 8;
+    const cbGrad = ctx.createLinearGradient(0, gridY, 0, gridY + gridSize);
+    cbGrad.addColorStop(0, corrCellColor(1.0, theme).fill);
+    cbGrad.addColorStop(0.5, corrCellColor(0.0, theme).fill);
+    cbGrad.addColorStop(1, corrCellColor(-1.0, theme).fill);
+    ctx.save();
+    ctx.fillStyle = cbGrad;
+    ctx.fillRect(cbX, gridY, cbW, gridSize);
+    ctx.strokeStyle = borderSubtle;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cbX + 0.5, gridY + 0.5, cbW - 1, gridSize - 1);
+
+    ctx.font = `500 9px ${fontMono}`;
+    ctx.fillStyle = axisText;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("+1.0", cbX + cbW + 4, gridY - 1);
+    ctx.textBaseline = "middle";
+    ctx.fillText("0.0", cbX + cbW + 4, gridY + gridSize * 0.5);
+    ctx.textBaseline = "bottom";
+    ctx.fillText("-1.0", cbX + cbW + 4, gridY + gridSize + 1);
+    ctx.restore();
+  } else {
+    ctx.save();
+    ctx.fillStyle = textMuted;
+    ctx.font = `500 12px ${fontSans}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      "Need ≥2 strategies & ≥10 trading days for correlation.",
+      splitX * 0.5,
+      height * 0.5,
+    );
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // RIGHT PANEL: Live CSCV PBO Logit Histogram (S=10, 252 Splits)
+  // =========================================================================
+  const rLeft = splitX + 14;
+  const rRight = width - 14;
+  const rPanelW = Math.max(120, rRight - rLeft);
+
+  ctx.save();
+  ctx.font = `600 11.5px ${fontSans}`;
+  ctx.fillStyle = textPrimary;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("CSCV Logit Histogram (S=10)", rLeft, 16);
+  ctx.restore();
+
+  if (!pboData || !pboData.valid) {
+    ctx.save();
+    const cardW = Math.min(rPanelW - 16, 330);
+    const cardH = 88;
+    const cardX = rLeft + (rPanelW - cardW) * 0.5;
+    const cardY = (height - cardH) * 0.5;
+    ctx.fillStyle = cssVar("--surface-2");
+    ctx.strokeStyle = borderSubtle;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = textPrimary;
+    ctx.font = `600 11.5px ${fontMono}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("CSCV Window Guard (≥200d)", cardX + cardW * 0.5, cardY + 28);
+
+    ctx.fillStyle = textSecondary;
+    ctx.font = `400 10.5px ${fontSans}`;
+    ctx.fillText(
+      pboData ? pboData.reason : "Insufficient observations.",
+      cardX + cardW * 0.5,
+      cardY + 49,
+    );
+    ctx.fillStyle = textMuted;
+    ctx.font = `400 9.5px ${fontMono}`;
+    ctx.fillText(
+      "Select Full window or wider regime to run 252 splits",
+      cardX + cardW * 0.5,
+      cardY + 69,
+    );
+    ctx.restore();
+    return { heatmap: heatmapHit, histBars };
+  }
+
+  // Top-right PBO & rank-corr status badge
+  ctx.save();
+  const pboPct = pboData.pbo * 100;
+  const pboColor =
+    pboData.pbo < 0.4
+      ? posColor
+      : pboData.pbo > 0.6
+        ? negColor
+        : textPrimary;
+  const rsSign = pboData.isOosRankCorr >= 0 ? "+" : "";
+  ctx.font = `600 10.5px ${fontMono}`;
+  ctx.fillStyle = pboColor;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText(
+    `PBO ${pboPct.toFixed(1)}% · r_s ${rsSign}${pboData.isOosRankCorr.toFixed(2)}`,
+    rRight,
+    16,
+  );
+  ctx.restore();
+
+  const rPlotX = rLeft + 34;
+  const rPlotY = 46;
+  const rPlotW = Math.max(80, rRight - 6 - rPlotX);
+  const rPlotH = Math.max(90, height - rPlotY - 46);
+
+  const bins = pboData.logitBins;
+  const nBins = bins.length;
+  const bound = Math.max(1.0, Math.abs(bins[0].lo));
+  const maxCount = Math.max(1, ...bins.map((b) => b.count));
+  const yTicks = niceTicks(0, Math.ceil(maxCount * 1.15), 4).filter((v) => v >= 0);
+  const yMax = Math.max(maxCount * 1.14, yTicks[yTicks.length - 1] || maxCount);
+
+  const xOfLogit = (lam) =>
+    rPlotX + ((lam + bound) / Math.max(1e-9, 2 * bound)) * rPlotW;
+  const yOfCount = (cnt) => rPlotY + ((yMax - cnt) / Math.max(1e-9, yMax)) * rPlotH;
+  const xZero = xOfLogit(0);
+
+  // Horizontal gridlines & Y ticks
+  ctx.save();
+  ctx.font = `10px ${fontMono}`;
+  ctx.textBaseline = "middle";
+  yTicks.forEach((t) => {
+    if (t > yMax + 1e-6) return;
+    const py = yOfCount(t);
+    ctx.strokeStyle = t === 0 ? borderStrong : gridColor;
+    ctx.lineWidth = t === 0 ? 1.2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(rPlotX, py);
+    ctx.lineTo(rPlotX + rPlotW, py);
+    ctx.stroke();
+
+    ctx.fillStyle = axisText;
+    ctx.textAlign = "right";
+    ctx.fillText(String(Math.round(t)), rPlotX - 6, py);
+  });
+  ctx.restore();
+
+  // Top semantic directional hints on either side of lambda = 0
+  ctx.save();
+  ctx.font = `600 9.5px ${fontMono}`;
+  ctx.textBaseline = "bottom";
+  ctx.fillStyle = negColor;
+  ctx.textAlign = "right";
+  ctx.fillText("← Overfit (λ < 0)", xZero - 6, rPlotY - 6);
+  ctx.fillStyle = posColor;
+  ctx.textAlign = "left";
+  ctx.fillText("Persistent (λ > 0) →", xZero + 6, rPlotY - 6);
+  ctx.restore();
+
+  // Draw histogram bars
+  const stepW = rPlotW / nBins;
+  const gap = stepW >= 18 ? 3 : 1.5;
+  for (let b = 0; b < nBins; b += 1) {
+    const bin = bins[b];
+    const xBar = rPlotX + b * stepW + gap * 0.5;
+    const wBar = Math.max(3, stepW - gap);
+    const yBar = yOfCount(bin.count);
+    const hBar = Math.max(0, rPlotY + rPlotH - yBar);
+    const isOverfit = bin.hi <= 1e-9;
+    const isHov = hoverHistBin === b;
+
+    histBars.push({
+      idx: b,
+      x: rPlotX + b * stepW,
+      y: rPlotY,
+      w: stepW,
+      h: rPlotH,
+      lo: bin.lo,
+      hi: bin.hi,
+      count: bin.count,
+      pct: (bin.count / Math.max(1, pboData.nSplits)) * 100,
+      isOverfit,
+    });
+
+    if (isHov) {
+      ctx.save();
+      ctx.fillStyle =
+        theme === "light"
+          ? "rgba(37, 99, 235, 0.06)"
+          : "rgba(122, 179, 255, 0.08)";
+      ctx.fillRect(rPlotX + b * stepW, rPlotY, stepW, rPlotH);
+      ctx.restore();
+    }
+
+    if (bin.count > 0 && hBar > 0.5) {
+      ctx.save();
+      ctx.fillStyle = isOverfit ? negColor : posColor;
+      ctx.globalAlpha = isHov ? 0.98 : 0.78;
+      ctx.beginPath();
+      ctx.roundRect(xBar, yBar, wBar, hBar, [3, 3, 0, 0]);
+      ctx.fill();
+      if (isHov) {
+        ctx.globalAlpha = 1.0;
+        ctx.strokeStyle = textPrimary;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Count micro-label above bar
+      if (wBar >= 16) {
+        ctx.save();
+        ctx.font = `${isHov ? "600" : "500"} 9px ${fontMono}`;
+        ctx.fillStyle = isHov ? textPrimary : axisText;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(String(bin.count), xBar + wBar * 0.5, Math.max(rPlotY + 9, yBar - 2));
+        ctx.restore();
+      }
+    }
+  }
+
+  // Zero dashed midline (lambda = 0)
+  ctx.save();
+  ctx.strokeStyle = borderStrong;
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(xZero, rPlotY);
+  ctx.lineTo(xZero, rPlotY + rPlotH);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Mean logit dotted accent marker
+  const xMean = Math.max(rPlotX + 2, Math.min(rPlotX + rPlotW - 2, xOfLogit(pboData.meanLogit)));
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 1.3;
+  ctx.setLineDash([2, 2]);
+  ctx.beginPath();
+  ctx.moveTo(xMean, rPlotY + 2);
+  ctx.lineTo(xMean, rPlotY + rPlotH);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = accentColor;
+  ctx.font = `600 9px ${fontMono}`;
+  const labelLeft = xMean > rPlotX + rPlotW - 46;
+  ctx.textAlign = labelLeft ? "right" : "left";
+  ctx.textBaseline = "top";
+  const muSign = pboData.meanLogit >= 0 ? "+" : "";
+  ctx.fillText(
+    `μ=${muSign}${pboData.meanLogit.toFixed(2)}`,
+    labelLeft ? xMean - 4 : xMean + 4,
+    rPlotY + 3,
+  );
+  ctx.restore();
+
+  // X-axis logit ticks
+  ctx.save();
+  ctx.font = `9.5px ${fontMono}`;
+  ctx.fillStyle = axisText;
+  ctx.textBaseline = "top";
+  const xTickVals = [-bound, -bound * 0.5, 0, bound * 0.5, bound];
+  xTickVals.forEach((v, idx) => {
+    const px = xOfLogit(v);
+    ctx.textAlign =
+      idx === 0 ? "left" : idx === xTickVals.length - 1 ? "right" : "center";
+    const lbl = Math.abs(v) < 1e-6 ? "0" : `${v > 0 ? "+" : ""}${v.toFixed(1)}`;
+    ctx.fillText(lbl, px, rPlotY + rPlotH + 6);
+  });
+
+  // Subtle stateful-learner caption at bottom
+  ctx.font = `400 9px ${fontMono}`;
+  ctx.fillStyle = textMuted;
+  ctx.textAlign = "center";
+  ctx.fillText(
+    "Logit λ = ln(ω / (1−ω)) · Online learners: temporal rank stability",
+    rPlotX + rPlotW * 0.5,
+    height - 15,
+  );
+  ctx.restore();
+
+  return { heatmap: heatmapHit, histBars };
+}

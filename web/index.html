@@ -185,6 +185,14 @@
             <span id="interaction-hint" class="hint-text">
               Drag to zoom · Double-click to reset
             </span>
+            <button
+              type="button"
+              id="share-link-btn"
+              class="subtle-btn share-btn"
+              title="Copy standalone shareable link to current view &amp; Quant Lab state"
+            >
+              Share
+            </button>
           </div>
         </div>
 
@@ -309,7 +317,7 @@
                 data-ql-mode="blend"
                 aria-selected="true"
               >
-                Blend Composer
+                Blend
               </button>
               <button
                 type="button"
@@ -319,7 +327,18 @@
                 data-ql-mode="stress"
                 aria-selected="false"
               >
-                Stress Fan (Block Bootstrap)
+                Stress Fan
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="ql-tab-corr"
+                class="seg-btn"
+                data-ql-mode="corr_pbo"
+                aria-selected="false"
+                title="Ward-clustered return correlation matrix &amp; live CSCV Probability of Backtest Overfitting"
+              >
+                Corr &amp; PBO
               </button>
             </div>
 
@@ -348,6 +367,38 @@
                 <option value="20">20d</option>
               </select>
               <button type="button" id="ql-reseed-btn" class="subtle-btn">Reseed</button>
+            </div>
+
+            <div id="ql-corr-actions" class="ql-actions hidden">
+              <span class="preset-label">Matrix:</span>
+              <div class="control-group control-group-compact" role="radiogroup" aria-label="Correlation matrix size">
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-btn"
+                  data-corr-matrix="preset"
+                  aria-checked="true"
+                  title="Active preset strategies (in-cell numeric correlations)"
+                >
+                  Preset
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="seg-btn"
+                  data-corr-matrix="all"
+                  aria-checked="false"
+                  title="All 28 strategies Ward-clustered overview"
+                >
+                  All 28
+                </button>
+              </div>
+              <label for="ql-pbo-scope" class="preset-label">PBO Scope:</label>
+              <select id="ql-pbo-scope" class="alloc-select ql-select-compact">
+                <option value="all_non_bench" selected>All Non-Bench (27)</option>
+                <option value="active_preset">Active Preset</option>
+                <option value="fully_invested">Fully-Invested OPS</option>
+              </select>
             </div>
           </div>
 
