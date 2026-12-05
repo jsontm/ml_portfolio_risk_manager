@@ -32,8 +32,26 @@ def test_from_adjusted_csv_all_risk_free_modes(tmp_path: Path) -> None:
     assert ds_ann.returns["SPY"] == pytest.approx((0.02, (104.0 - 102.0) / 102.0), rel=1e-12)
     assert ds_ann.uses_adjusted_close == {"SPY": True, "TLT": True}
     assert ds_ann.risk_free_returns is not None
-    assert ds_ann.risk_free_returns[0] == pytest.approx(1.025 ** (1.0 / 252.0) - 1.0, rel=1e-12)
-    assert ds_ann.risk_free_returns[1] == pytest.approx(1.05 ** (1.0 / 252.0) - 1.0, rel=1e-12)
+    # Strict zero-lookahead: period (t-1, t] accrues prior-close yield rf_raw[t-1].
+    assert ds_ann.risk_free_returns[0] == pytest.approx(0.0, abs=1e-12)
+    assert ds_ann.risk_free_returns[1] == pytest.approx(1.025 ** (1.0 / 252.0) - 1.0, rel=1e-12)
+
+    # Mutating final-day closing RF_PCT (2022-01-05) must not leak backward into 2022-01-05 return.
+    csv_pert = tmp_path / "etfs_pert.csv"
+    csv_pert.write_text(
+        "date,SPY,TLT,RF_PCT,RF_DAILY,BIL\n"
+        "2022-01-05,104.0,99.0,99.0,0.0900,100.04\n"
+        "2022-01-03,100.0,100.0,0.0,0.0000,100.00\n"
+        "2022-01-04,102.0,101.0,2.5,0.0001,100.02\n",
+        encoding="utf-8",
+    )
+    ds_ann_pert = AlignedStockDataset.from_adjusted_csv(
+        csv_pert,
+        tickers=("SPY", "TLT"),
+        risk_free_column="RF_PCT",
+        risk_free_mode="annual_pct",
+    )
+    assert ds_ann_pert.risk_free_returns == ds_ann.risk_free_returns
 
     ds_daily = AlignedStockDataset.from_adjusted_csv(
         csv_file,
@@ -41,7 +59,7 @@ def test_from_adjusted_csv_all_risk_free_modes(tmp_path: Path) -> None:
         risk_free_column="RF_DAILY",
         risk_free_mode="daily_return",
     )
-    assert ds_daily.risk_free_returns == pytest.approx((0.0001, 0.0002), rel=1e-12)
+    assert ds_daily.risk_free_returns == pytest.approx((0.0000, 0.0001), rel=1e-12)
 
     ds_price = AlignedStockDataset.from_adjusted_csv(
         csv_file,
@@ -161,7 +179,43 @@ def test_fetch_modern_etfs_parsers_rf_alignment_and_mocked_write(
     assert ds.tickers == ("SPY", "TLT")
     assert ds.dates == ("2020-01-03", "2020-01-06")
     assert ds.risk_free_returns is not None
-    assert ds.risk_free_returns[0] == pytest.approx((1.0149) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+    # Prior-close causal alignment: 2020-01-03 accrues 2020-01-02's carried rate (1.52%).
+    assert ds.risk_free_returns[0] == pytest.approx((1.0152) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+    assert ds.risk_free_returns[1] == pytest.approx((1.0149) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+
+    # Zero-backfill guard: RF starting after common_dates[0] must raise cleanly.
+    with pytest.raises(RuntimeError, match="refusing to backfill"):
+        fme._align_risk_free_series(["2020-01-02", "2020-01-03"], {"2020-01-03": 1.49})
+
+    # FRED negative T-bill print clamps to 0.0% floor identically to Yahoo ^IRX.
+    neg_fred = fme._parse_fred_dtb3("observation_date,DTB3\n2020-03-25,-0.02\n2020-03-26,0.03\n")
+    assert neg_fred == {"2020-03-25": 0.0, "2020-03-26": 0.03}
+
+    # Non-shrink overwrite guard refuses shorter overwrite unless force=True.
+    with pytest.raises(RuntimeError, match="Refusing to shrink"):
+        fme.fetch_and_write_modern_etfs(
+            tickers=("SPY", "TLT"),
+            start_date="2020-01-03",
+            output_path=out_csv,
+            include_fred_rf=True,
+            source="stooq",
+            request_delay=0.0,
+        )
+    fme.fetch_and_write_modern_etfs(
+        tickers=("SPY", "TLT"),
+        start_date="2020-01-03",
+        output_path=out_csv,
+        include_fred_rf=True,
+        source="stooq",
+        request_delay=0.0,
+        force=True,
+    )
+    ds_shrunk = AlignedStockDataset.from_adjusted_csv(
+        out_csv,
+        risk_free_column="RF_PCT_ANN",
+        risk_free_mode="annual_pct",
+    )
+    assert ds_shrunk.n_periods == 1
 
 
 def test_fetch_modern_etfs_yahoo_v8_parser_failover_and_write(
@@ -181,7 +235,10 @@ def test_fetch_modern_etfs_yahoo_v8_parser_failover_and_write(
                 "chart": {
                     "result": [
                         {
-                            "meta": {"gmtoffset": -18000},
+                            "meta": {
+                                "gmtoffset": -18000,
+                                "exchangeTimezoneName": "America/New_York",
+                            },
                             "timestamp": ts_list,
                             "indicators": {
                                 "quote": [{"close": [999.0, 999.0, 999.0]}],
@@ -267,7 +324,10 @@ def test_fetch_modern_etfs_fred_timeout_falls_back_to_yahoo_irx(
                 "chart": {
                     "result": [
                         {
-                            "meta": {"gmtoffset": -18000},
+                            "meta": {
+                                "gmtoffset": -18000,
+                                "exchangeTimezoneName": "America/New_York",
+                            },
                             "timestamp": ts_list,
                             "indicators": {"quote": [{"close": vals}]},
                         }
@@ -306,8 +366,9 @@ def test_fetch_modern_etfs_fred_timeout_falls_back_to_yahoo_irx(
         risk_free_mode="annual_pct",
     )
     assert ds.risk_free_returns is not None
-    assert ds.risk_free_returns[0] == pytest.approx(0.0, abs=1e-12)
-    assert ds.risk_free_returns[1] == pytest.approx((1.0425) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+    # Prior-close causal alignment: period 0 accrues 1.50%, period 1 accrues clamped 0.0%.
+    assert ds.risk_free_returns[0] == pytest.approx((1.015) ** (1.0 / 252.0) - 1.0, rel=1e-9)
+    assert ds.risk_free_returns[1] == pytest.approx(0.0, abs=1e-12)
 
 
 

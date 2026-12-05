@@ -4,7 +4,7 @@ on:
   push:
     branches: ["master"]
   schedule:
-    # Refresh live 2019-present ETF & FRED T-bill data on the 1st of each month
+    # Refresh live 2007-present ETF & 3M T-bill data on the 1st of each month
     - cron: "0 14 1 * *"
   workflow_dispatch:
 
@@ -29,9 +29,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Fetch live 2019-present cross-asset ETFs & FRED DTB3 yields (best-effort)
+      - name: Fetch live 2007-present cross-asset ETFs & 3M T-bill yields (best-effort)
         continue-on-error: true
-        run: python3 scripts/fetch_modern_etfs.py --source yahoo --start-date 2019-01-01
+        run: python3 scripts/fetch_modern_etfs.py --source yahoo --start-date 2007-01-01
 
       - name: Export interactive backtest JSON bundle
         run: python3 -m src.reporting.export_web_data
@@ -44,14 +44,14 @@ jobs:
           from src.reporting.export_web_data import verify_bundle_budgets
           web_data = Path('web/data')
           m = json.load(open(web_data / 'manifest.json'))
-          print('Schema version:', m['schema_version'], '| Datasets:', m['dataset_order'])
+          print('Schema version:', m['schema_version'], '| Default:', m['default_dataset'], '| Datasets:', m['dataset_order'])
           for k in m['dataset_order']:
               d = m['datasets'][k]
               print(f\"  - {k}: {d['start_date']} -> {d['end_date']} ({d['n_periods']}d, RF={d.get('has_risk_free')})\")
           files = {p.name: p for p in web_data.glob('*.json')}
           sizes = verify_bundle_budgets(files)
           for fname, sz in sorted(sizes.items()):
-              print(f'  [OK] {fname:<28} {sz/1024:.1f} KiB ({sz:,d} B)')
+              print(f'  [OK] {fname:<34} {sz/1024:.1f} KiB ({sz:,d} B)')
           "
 
       - name: Prepare GitHub Pages bundle

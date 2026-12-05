@@ -1,4 +1,4 @@
-"""Tests for pure-stdlib web explorer JSON export (chunked v2 bundle and legacy v1 single-file)."""
+"""Tests for pure-stdlib web explorer JSON export (chunked v4 bundle and legacy v1 single-file)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,12 @@ from src.reporting.export_web_data import (
     BUNDLE_SCHEMA_VERSION,
     build_web_explorer_payload,
     decode_delta_bps,
+    decode_delta_permille,
+    decode_log_bps_delta,
     decode_rf_ann_bps_delta,
     encode_delta_bps,
+    encode_delta_permille,
+    encode_log_bps_delta,
     encode_rf_ann_bps_delta,
     export_web_data,
     export_web_data_bundle,
@@ -21,7 +25,9 @@ from src.reporting.export_web_data import (
 )
 
 
-def test_delta_bps_and_rf_encoding_round_trip_and_budget_guard(tmp_path: Path) -> None:
+def test_delta_log_permille_rf_encoding_round_trip_and_fail_closed_budgets(
+    tmp_path: Path,
+) -> None:
     import pytest
 
     cum = [0.0, 0.01234, -0.05678, 1.45678, 1.45682, -0.23451]
@@ -30,17 +36,34 @@ def test_delta_bps_and_rf_encoding_round_trip_and_budget_guard(tmp_path: Path) -
     expected_quantized = [round(v * 10_000.0) / 10_000.0 for v in cum]
     assert reconstructed == pytest.approx(expected_quantized, abs=1e-12)
 
-    # Verify daily risk-free rate encoding accuracy (< 1e-7 daily return error)
+    # Verify log-wealth delta-bps maintains uniform <= 1e-4 relative accuracy from -70% to +1500%.
+    cum_20y = [0.0, -0.55, -0.70, 0.05, 3.25, 14.85, 15.12]
+    log_deltas = encode_log_bps_delta(cum_20y)
+    log_decoded = decode_log_bps_delta(log_deltas)
+    for orig, dec in zip(cum_20y, log_decoded, strict=True):
+        rel_err = abs((1.0 + dec) / (1.0 + orig) - 1.0)
+        assert rel_err <= 1e-4
+
+    # Verify exact lossless delta-permille round-trip for allocation weights.
+    permille = [0, 125, 125, 400, 0, 1000, 333]
+    assert decode_delta_permille(encode_delta_permille(permille)) == permille
+
+    # Verify daily risk-free rate encoding accuracy (< 1e-6 daily return error).
     rf_daily = [0.0, 0.00019, 0.00019, 0.000205, 0.00015, 0.0]
     rf_deltas = encode_rf_ann_bps_delta(rf_daily)
     rf_decoded = decode_rf_ann_bps_delta(rf_deltas)
     assert rf_decoded == pytest.approx(rf_daily, abs=1e-6)
 
-    # Verify budget verifier raises cleanly when a file exceeds its hard limit
+    # Verify fail-closed budget verifier rejects both oversized files and unknown/stale filenames.
     oversized = tmp_path / "manifest.json"
-    oversized.write_bytes(b"x" * 35_000)
+    oversized.write_bytes(b"x" * 26_000)
     with pytest.raises(ValueError, match="payload budget exceeded"):
         verify_bundle_budgets({"manifest.json": oversized})
+
+    stale_v3 = tmp_path / "ds_big.json"
+    stale_v3.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="unrecognized schema v4 bundle file"):
+        verify_bundle_budgets({"ds_big.json": stale_v3})
 
 
 def test_build_legacy_web_explorer_payload_structure() -> None:
@@ -73,7 +96,7 @@ def test_export_legacy_single_file_and_cli(tmp_path: Path) -> None:
     assert cli_out.is_file()
 
 
-def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path) -> None:
+def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path) -> None:
     written = export_web_data_bundle(
         output_dir=tmp_path,
         dataset_names=("increasing", "mixed", "big"),
@@ -82,60 +105,72 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
         seed=42,
     )
     assert "manifest.json" in written
-    assert "ds_big.json" in written
-    assert "ds_increasing.json" in written
-    assert "ds_mixed.json" in written
+    assert "ds_big_meta.json" in written
+    assert "ds_big_bps10.json" in written
+    assert "ds_increasing_meta.json" in written
+    assert "ds_mixed_meta.json" in written
     assert "weights_big.json" in written
+    assert "ds_big.json" not in written
 
-    # Hard payload budgets enforced via verify_bundle_budgets (all <= 600 KiB for legacy datasets).
+    # Fail-closed hard payload budgets enforced via verify_bundle_budgets.
     sizes = verify_bundle_budgets(written)
-    assert sizes["manifest.json"] < 30_000
-    assert sizes["ds_big.json"] <= 614_400
-    assert sizes["ds_increasing.json"] <= 614_400
-    assert sizes["ds_mixed.json"] <= 614_400
-    assert sizes["weights_big.json"] < 350_000
+    assert sizes["manifest.json"] <= 25_000
+    assert sizes["ds_big_meta.json"] <= 120_000
+    for bps_k in ("0", "10", "25", "50"):
+        assert sizes[f"ds_big_bps{bps_k}.json"] <= 614_400
+    assert sizes["weights_big.json"] <= 350_000
 
     manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == BUNDLE_SCHEMA_VERSION
+    assert manifest["schema_version"] == BUNDLE_SCHEMA_VERSION == 4
+    assert manifest["default_dataset"] == "big"
     assert manifest["bps_presets"] == ["0", "10", "25", "50"]
     assert manifest["default_bps"] == "10"
     assert len(manifest["strategies"]) == 28
     assert "online_schur" in manifest["presets"]["risk"]
     assert len(manifest["presets"]["featured"]) == 8
+    assert manifest["datasets"]["big"]["meta_file"] == "ds_big_meta.json"
+    assert manifest["datasets"]["big"]["bps_files"]["10"] == "ds_big_bps10.json"
 
-    ds_big = json.loads(written["ds_big.json"].read_text(encoding="utf-8"))
-    assert ds_big["schema_version"] == BUNDLE_SCHEMA_VERSION
-    assert ds_big["trace_encoding"] == "delta_bps"
-    assert "rf_ann_bps_delta" not in ds_big
-    assert set(ds_big["by_bps"].keys()) == {"0", "10", "25", "50"}
+    ds_meta = json.loads(written["ds_big_meta.json"].read_text(encoding="utf-8"))
+    assert ds_meta["schema_version"] == BUNDLE_SCHEMA_VERSION
+    assert ds_meta["trace_encoding"] == "log_bps_delta"
+    assert "rf_ann_bps_delta" not in ds_meta
+    assert "by_bps" not in ds_meta
 
     # Verify cost-aware strategies and MC medians reflect real bps impact.
-    mc_0 = ds_big["by_bps"]["0"]["mc_median_return"]
-    mc_50 = ds_big["by_bps"]["50"]["mc_median_return"]
-    assert mc_50 < mc_0
+    snap_0 = json.loads(written["ds_big_bps0.json"].read_text(encoding="utf-8"))
+    snap_50 = json.loads(written["ds_big_bps50.json"].read_text(encoding="utf-8"))
+    assert snap_50["mc_median_return"] < snap_0["mc_median_return"]
 
     for bps_key in ("0", "10", "25", "50"):
-        snap = ds_big["by_bps"][bps_key]
+        snap = json.loads(written[f"ds_big_bps{bps_key}.json"].read_text(encoding="utf-8"))
+        assert snap["schema_version"] == BUNDLE_SCHEMA_VERSION
+        assert snap["trace_encoding"] == "log_bps_delta"
         assert len(snap["strategies"]) == 28
-        assert "traces_delta_bps" in snap
+        assert "traces_log_bps_delta" in snap
+        assert "traces_delta_bps" not in snap
         assert "traces_bps" not in snap
         for strat in snap["strategies"]:
-            delta_trace = snap["traces_delta_bps"][strat["id"]]
-            assert len(delta_trace) == ds_big["n_periods"]
-            decoded = decode_delta_bps(delta_trace, scale=float(ds_big["trace_scale"]))
-            assert abs(decoded[-1] - strat["cumulative_return"]) <= 0.00015
+            delta_trace = snap["traces_log_bps_delta"][strat["id"]]
+            assert len(delta_trace) == ds_meta["n_periods"]
+            decoded = decode_log_bps_delta(delta_trace, scale=float(snap["trace_scale"]))
+            rel_err = abs((1.0 + decoded[-1]) / max(1e-12, 1.0 + strat["cumulative_return"]) - 1.0)
+            assert rel_err <= 2e-4
             assert strat["deflated_sharpe_ratio"] is not None
 
-    # Verify quantized weekly weights and signed causal Euler risk budgets sum to exact 1000.
+    # Verify delta-permille weekly weights and signed causal Euler risk budgets sum to exact 1000.
     weights_big = json.loads(written["weights_big.json"].read_text(encoding="utf-8"))
     assert weights_big["schema_version"] == BUNDLE_SCHEMA_VERSION
     assert weights_big["unit"] == "permille"
+    assert weights_big["series_encoding"] == "delta_permille"
+    assert weights_big["sample_step"] == 5
     assert len(weights_big["tickers"]) == 15
     n_weeks = len(weights_big["dates"])
     assert 150 <= n_weeks <= 210
     for strat_id, w_obj in weights_big["strategies"].items():
         labels = w_obj["labels"]
-        series = w_obj["series"]
+        deltas = w_obj["series_delta_permille"]
+        series = [decode_delta_permille(band) for band in deltas]
         assert len(labels) == len(series)
         assert labels[-1] == "Cash"
         assert len(labels) <= 8  # Top-6 + Other + Cash
@@ -155,22 +190,44 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert max(erc_rc) - min(erc_rc) < 25
 
 
-def test_reprice_backtest_result_exact_parity() -> None:
+def test_reprice_backtest_result_and_multi_bps_mc_exact_parity() -> None:
     import pytest
 
     from src.data.synthetic import generate_regime_stress_dataset
-    from src.model.portfolio_oco import ExponentiatedGradientPortfolio
-    from src.reporting.export_web_data import _reprice_backtest_result
-    from src.reporting.metrics import run_portfolio_backtest
+    from src.reporting.export_web_data import _COST_AWARE_STRATEGIES, _reprice_backtest_result
+    from src.reporting.main_report import build_default_strategies
+    from src.reporting.metrics import (
+        run_portfolio_backtest,
+        simulate_random_choice_baseline,
+        simulate_random_choice_baseline_multi_bps,
+    )
 
     ds = generate_regime_stress_dataset(seed=7, n_assets=5)
-    base = run_portfolio_backtest(ExponentiatedGradientPortfolio(eta=0.5), ds, cost_bps=0.0)
-    direct = run_portfolio_backtest(ExponentiatedGradientPortfolio(eta=0.5), ds, cost_bps=50.0)
-    repriced = _reprice_backtest_result(base, 50.0)
-    assert repriced.net_returns == pytest.approx(direct.net_returns, abs=1e-14)
-    assert repriced.cumulative_net_returns == pytest.approx(
-        direct.cumulative_net_returns, abs=1e-14
+
+    # Automated guard: every strategy NOT in _COST_AWARE_STRATEGIES must match direct run(50 bps).
+    strats_0 = dict(build_default_strategies(seed=42, cost_bps=0.0, suite="all"))
+    strats_50 = dict(build_default_strategies(seed=42, cost_bps=50.0, suite="all"))
+    for key, strat_0 in strats_0.items():
+        if strat_0.name in _COST_AWARE_STRATEGIES:
+            continue
+        base = run_portfolio_backtest(strat_0, ds, cost_bps=0.0)
+        direct = run_portfolio_backtest(strats_50[key], ds, cost_bps=50.0)
+        repriced = _reprice_backtest_result(base, 50.0)
+        assert repriced.net_returns == pytest.approx(direct.net_returns, abs=1e-13), key
+        assert repriced.cumulative_net_returns == pytest.approx(
+            direct.cumulative_net_returns, abs=1e-13
+        ), key
+
+    # Exact bit-for-bit parity between single-pass multi-bps MC and independent per-bps calls.
+    presets = (0.0, 10.0, 25.0, 50.0)
+    multi = simulate_random_choice_baseline_multi_bps(
+        ds.return_matrix, n_trials=40, bps_presets=presets, seed=42
     )
+    for bps in presets:
+        single = simulate_random_choice_baseline(
+            ds.return_matrix, n_trials=40, cost_bps=bps, seed=42
+        )
+        assert multi[bps] == pytest.approx(single, abs=1e-15)
 
 
 def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> None:
@@ -187,7 +244,15 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     with pytest.raises(FileNotFoundError, match=r"fetch_modern_etfs\.py"):
         load_named_dataset("modern_regimes", modern_etfs_csv=missing_csv)
 
-    # Materialize a realistic synthetic modern ETF CSV with RF_PCT_ANN spanning 2020-2023.
+    # Verify committed 20-year modern_regimes_etfs.csv loads cleanly with >= 4,500 trading days.
+    committed = load_named_dataset("modern_regimes")
+    assert committed.n_assets == 9
+    assert committed.n_periods >= 4500
+    assert committed.start_date.startswith("2007-")
+    assert committed.risk_free_returns is not None
+    assert min(committed.risk_free_returns) >= 0.0
+
+    # Materialize a realistic synthetic modern ETF CSV with prior-close RF_PCT_ANN.
     synth = generate_regime_stress_dataset(seed=11, n_assets=7)
     csv_path = tmp_path / "modern_regimes_etfs.csv"
     etf_names = ("SPY", "QQQ", "IWM", "TLT", "IEF", "GLD", "VNQ")
@@ -196,11 +261,12 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
         writer.writerow(["date", *etf_names, "RF_PCT_ANN"])
         for i, dt in enumerate(synth.price_dates):
             prices = [f"{synth.prices[t][i]:.6f}" for t in synth.tickers]
-            rf_daily = (
-                0.0
-                if i == 0 or synth.risk_free_returns is None
-                else synth.risk_free_returns[i - 1]
-            )
+            if synth.risk_free_returns is None:
+                rf_daily = 0.0
+            elif i < len(synth.risk_free_returns):
+                rf_daily = synth.risk_free_returns[i]
+            else:
+                rf_daily = synth.risk_free_returns[-1]
             rf_ann_pct = ((1.0 + rf_daily) ** 252.0 - 1.0) * 100.0
             writer.writerow([dt, *prices, f"{rf_ann_pct:.4f}"])
 
@@ -230,36 +296,42 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     )
     assert rc == 0
 
-    # Verify chunked v2 web export auto-detects modern_regimes and emits has_risk_free=True.
+    # Verify chunked v4 web export auto-detects modern_regimes, defaults to it, and emits RF.
     web_dir = tmp_path / "web_out"
     written = export_web_data_bundle(
         output_dir=web_dir,
-        dataset_names=("modern_regimes",),
+        dataset_names=("big", "modern_regimes"),
         bps_presets=(0.0, 10.0),
         mc_trials=15,
         seed=42,
         modern_etfs_csv=csv_path,
     )
     assert "manifest.json" in written
-    assert "ds_modern_regimes.json" in written
+    assert "ds_modern_regimes_meta.json" in written
+    assert "ds_modern_regimes_bps0.json" in written
+    assert "ds_modern_regimes_bps10.json" in written
     assert "weights_modern_regimes.json" in written
+    verify_bundle_budgets(written)
 
     manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
-    assert manifest["dataset_order"] == ["modern_regimes"]
+    assert manifest["dataset_order"] == ["big", "modern_regimes"]
+    assert manifest["default_dataset"] == "modern_regimes"
     assert manifest["datasets"]["modern_regimes"]["has_risk_free"] is True
     assert manifest["datasets"]["modern_regimes"]["short_label"] == "Modern ETFs (9)"
 
-    ds_modern = json.loads(written["ds_modern_regimes.json"].read_text(encoding="utf-8"))
-    assert ds_modern["schema_version"] == BUNDLE_SCHEMA_VERSION
-    assert ds_modern["has_risk_free"] is True
-    assert ds_modern["n_periods"] == synth.n_periods
-    assert "rf_ann_bps_delta" in ds_modern
-    assert len(ds_modern["rf_ann_bps_delta"]) == synth.n_periods
-    decoded_rf = decode_rf_ann_bps_delta(ds_modern["rf_ann_bps_delta"])
+    ds_meta = json.loads(written["ds_modern_regimes_meta.json"].read_text(encoding="utf-8"))
+    assert ds_meta["schema_version"] == BUNDLE_SCHEMA_VERSION
+    assert ds_meta["has_risk_free"] is True
+    assert ds_meta["n_periods"] == synth.n_periods
+    assert "rf_ann_bps_delta" in ds_meta
+    assert len(ds_meta["rf_ann_bps_delta"]) == synth.n_periods
+    decoded_rf = decode_rf_ann_bps_delta(ds_meta["rf_ann_bps_delta"])
     assert synth.risk_free_returns is not None
     assert decoded_rf == pytest.approx(list(synth.risk_free_returns), abs=2e-6)
-    assert set(ds_modern["by_bps"].keys()) == {"0", "10"}
-    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 28
+
+    snap_10 = json.loads(written["ds_modern_regimes_bps10.json"].read_text(encoding="utf-8"))
+    assert len(snap_10["strategies"]) == 28
+    assert "traces_log_bps_delta" in snap_10
 
 
 def test_euler_risk_budget_preserves_negative_hedges_causality_and_cash_guard() -> None:

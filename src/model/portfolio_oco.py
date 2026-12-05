@@ -12,6 +12,7 @@ import math
 import operator
 from collections import deque
 from collections.abc import Sequence
+from itertools import repeat
 from typing import Literal, Protocol, runtime_checkable
 
 from src.model.epsilon_greedy import EpsilonGreedy
@@ -259,6 +260,8 @@ class FollowTheLeaderPortfolio:
         self._asset_relatives: list[list[float]] = []
         self._dots: list[float] = []
         self._weights: list[float] = []
+        self._grad_sums: list[float] = []
+        self._has_tiny_rel: bool = False
 
     @property
     def name(self) -> str:
@@ -272,14 +275,13 @@ class FollowTheLeaderPortfolio:
         self._asset_relatives = [[] for _ in range(n_assets)]
         self._dots = []
         self._weights = [1.0 / float(n_assets)] * n_assets
+        self._grad_sums = []
+        self._has_tiny_rel = False
 
-    def _compute_bcrp_gradients(self) -> list[float]:
-        t_count = len(self._dots)
-        inv_t = 1.0 / float(t_count)
-        inv_dots = [1.0 / d for d in self._dots]
-        return [
-            sum(map(operator.mul, col, inv_dots)) * inv_t for col in self._asset_relatives
-        ]
+    def _compute_bcrp_grad_sums(self) -> list[float]:
+        inv_dots = list(map(operator.truediv, repeat(1.0), self._dots))
+        mul = operator.mul
+        return [sum(map(mul, col, inv_dots)) for col in self._asset_relatives]
 
     def _solve_cover_bcrp(self) -> list[float]:
         """Solve historical BCRP on the simplex via Pairwise Frank-Wolfe with 1D Newton."""
@@ -290,14 +292,27 @@ class FollowTheLeaderPortfolio:
             winners = [idx for idx, r_val in enumerate(rels) if abs(r_val - max_rel) <= 1e-12]
             share = 1.0 / float(len(winners))
             weights = [share if idx in winners else 0.0 for idx in range(self._n_assets)]
-            self._dots[0] = max(_MIN_PRICE_RELATIVE, max_rel)
+            dot0 = max(_MIN_PRICE_RELATIVE, max_rel)
+            self._dots[0] = dot0
+            inv0 = 1.0 / dot0
+            self._grad_sums = [r * inv0 for r in rels]
             return weights
 
         weights = list(self._weights)
         inv_t = 1.0 / float(t_count)
+        mul = operator.mul
+        add = operator.add
+        sub = operator.sub
+        truediv = operator.truediv
+        use_fast = not self._has_tiny_rel
 
-        for _ in range(self.max_iter):
-            grads = self._compute_bcrp_gradients()
+        for it in range(self.max_iter):
+            if it == 0 and self._grad_sums and (t_count & 255) != 0:
+                grads = [gs * inv_t for gs in self._grad_sums]
+            else:
+                self._grad_sums = self._compute_bcrp_grad_sums()
+                grads = [gs * inv_t for gs in self._grad_sums]
+
             i_fw = max(range(self._n_assets), key=grads.__getitem__)
             if grads[i_fw] - 1.0 <= self.tol:
                 break
@@ -310,13 +325,17 @@ class FollowTheLeaderPortfolio:
             gamma_max = weights[i_away]
             col_fw = self._asset_relatives[i_fw]
             col_away = self._asset_relatives[i_away]
-            deltas = list(map(operator.sub, col_fw, col_away))
+            deltas = list(map(sub, col_fw, col_away))
             dots = self._dots
 
             # Check right boundary first: hits exact boundary zeros in a single step.
-            g_right = 0.0
-            for p_val, d_val in zip(dots, deltas, strict=True):
-                g_right += d_val / max(_MIN_PRICE_RELATIVE, p_val + gamma_max * d_val)
+            if use_fast:
+                denoms_r = map(add, dots, map(mul, repeat(gamma_max), deltas))
+                g_right = sum(map(truediv, deltas, denoms_r))
+            else:
+                g_right = 0.0
+                for p_val, d_val in zip(dots, deltas, strict=True):
+                    g_right += d_val / max(_MIN_PRICE_RELATIVE, p_val + gamma_max * d_val)
 
             if g_right >= 0.0:
                 gamma = gamma_max
@@ -324,12 +343,9 @@ class FollowTheLeaderPortfolio:
                 lo = 0.0
                 hi = gamma_max
                 # Initial safeguarded Newton guess from gamma = 0.
-                g0 = 0.0
-                h0 = 0.0
-                for p_val, d_val in zip(dots, deltas, strict=True):
-                    ratio = d_val / p_val
-                    g0 += ratio
-                    h0 -= ratio * ratio
+                ratios0 = list(map(truediv, deltas, dots))
+                g0 = sum(ratios0)
+                h0 = -sum(map(mul, ratios0, ratios0))
                 if h0 < 0.0:
                     cand = -g0 / h0
                     gamma = cand if lo < cand < hi else 0.5 * (lo + hi)
@@ -337,13 +353,19 @@ class FollowTheLeaderPortfolio:
                     gamma = 0.5 * (lo + hi)
 
                 for _ in range(12):
-                    g_val = 0.0
-                    h_val = 0.0
-                    for p_val, d_val in zip(dots, deltas, strict=True):
-                        denom = max(_MIN_PRICE_RELATIVE, p_val + gamma * d_val)
-                        ratio = d_val / denom
-                        g_val += ratio
-                        h_val -= ratio * ratio
+                    if use_fast:
+                        denoms = map(add, dots, map(mul, repeat(gamma), deltas))
+                        ratios = list(map(truediv, deltas, denoms))
+                        g_val = sum(ratios)
+                        h_val = -sum(map(mul, ratios, ratios))
+                    else:
+                        g_val = 0.0
+                        h_val = 0.0
+                        for p_val, d_val in zip(dots, deltas, strict=True):
+                            denom = max(_MIN_PRICE_RELATIVE, p_val + gamma * d_val)
+                            ratio = d_val / denom
+                            g_val += ratio
+                            h_val -= ratio * ratio
                     if abs(g_val) * inv_t <= 1e-10:
                         break
                     if g_val > 0.0:
@@ -368,10 +390,14 @@ class FollowTheLeaderPortfolio:
                 weights[i_away] = 0.0
             total = sum(weights)
             weights = [w / total for w in weights]
-            self._dots = [
-                max(_MIN_PRICE_RELATIVE, p_val + gamma * d_val)
-                for p_val, d_val in zip(dots, deltas, strict=True)
-            ]
+            if use_fast:
+                self._dots = list(map(add, dots, map(mul, repeat(gamma), deltas)))
+            else:
+                self._dots = [
+                    max(_MIN_PRICE_RELATIVE, p_val + gamma * d_val)
+                    for p_val, d_val in zip(dots, deltas, strict=True)
+                ]
+            self._grad_sums = []
 
         return weights
 
@@ -397,9 +423,16 @@ class FollowTheLeaderPortfolio:
             self._weights = [share if idx in leaders else 0.0 for idx in range(self._n_assets)]
         else:
             for idx, rel in enumerate(x_t):
+                if rel <= 1e-6:
+                    self._has_tiny_rel = True
                 self._asset_relatives[idx].append(rel)
-            new_dot = sum(map(operator.mul, self._weights, x_t))
-            self._dots.append(max(_MIN_PRICE_RELATIVE, new_dot))
+            new_dot = max(_MIN_PRICE_RELATIVE, sum(map(operator.mul, self._weights, x_t)))
+            self._dots.append(new_dot)
+            if self._grad_sums:
+                inv_new = 1.0 / new_dot
+                grad_sums = self._grad_sums
+                for idx, rel in enumerate(x_t):
+                    grad_sums[idx] += rel * inv_new
             self._weights = self._solve_cover_bcrp()
 
 

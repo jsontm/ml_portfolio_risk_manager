@@ -195,8 +195,8 @@ def test_metrics_multiple_testing_export_and_cli_integration(
         mc_trials=20,
         seed=42,
     )
-    ds_inc = json.loads(written["ds_increasing.json"].read_text(encoding="utf-8"))
-    for strat in ds_inc["by_bps"]["10"]["strategies"]:
+    snap_10 = json.loads(written["ds_increasing_bps10.json"].read_text(encoding="utf-8"))
+    for strat in snap_10["strategies"]:
         assert strat["e_value_vs_ew"] is not None
         assert strat["max_e_value_vs_ew"] is not None
         if strat["id"] == "equal_weight":

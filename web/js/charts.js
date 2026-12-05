@@ -137,6 +137,102 @@ function gridColors(theme) {
 }
 
 /**
+ * Trace a polyline onto Canvas2D using exact min-max pixel-bucket downsampling
+ * whenever the plotted index span exceeds ``2 * plotW`` points. Preserves every
+ * intraday peak/trough pixel-for-pixel while bounding canvas segments at <=2/px
+ * for smooth 60fps hover scrubbing on 20-year (5,000+ day) histories.
+ */
+function traceSeriesPath(
+  ctx,
+  series,
+  startIdx,
+  endIdx,
+  xOf,
+  yOf,
+  scaleMult,
+  plotW,
+  continueFromCurrent = false,
+) {
+  const count = endIdx - startIdx + 1;
+  if (count <= 0) return;
+
+  let started = continueFromCurrent;
+  const emit = (idx, raw) => {
+    const px = xOf(idx);
+    const py = yOf(raw * scaleMult);
+    if (!started) {
+      ctx.moveTo(px, py);
+      started = true;
+    } else {
+      ctx.lineTo(px, py);
+    }
+  };
+
+  if (count <= Math.max(2, Math.floor(plotW) * 2)) {
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      const raw = series[i];
+      if (!Number.isFinite(raw)) continue;
+      emit(i, raw);
+    }
+    return;
+  }
+
+  const nBuckets = Math.max(1, Math.floor(plotW));
+  const step = count / nBuckets;
+  for (let b = 0; b < nBuckets; b += 1) {
+    const bStart = startIdx + Math.floor(b * step);
+    const bEnd =
+      b === nBuckets - 1
+        ? endIdx
+        : Math.min(endIdx, startIdx + Math.floor((b + 1) * step) - 1);
+    let firstIdx = -1;
+    let firstVal = 0;
+    let lastIdx = -1;
+    let lastVal = 0;
+    let minIdx = -1;
+    let minVal = Infinity;
+    let maxIdx = -1;
+    let maxVal = -Infinity;
+
+    for (let i = bStart; i <= bEnd; i += 1) {
+      const raw = series[i];
+      if (!Number.isFinite(raw)) continue;
+      if (firstIdx < 0) {
+        firstIdx = i;
+        firstVal = raw;
+      }
+      lastIdx = i;
+      lastVal = raw;
+      if (raw < minVal) {
+        minVal = raw;
+        minIdx = i;
+      }
+      if (raw > maxVal) {
+        maxVal = raw;
+        maxIdx = i;
+      }
+    }
+
+    if (minIdx < 0) continue;
+    if (b === 0 && firstIdx < minIdx && firstIdx < maxIdx) {
+      emit(firstIdx, firstVal);
+    }
+    if (minIdx === maxIdx) {
+      emit(minIdx, minVal);
+    } else if (minIdx < maxIdx) {
+      emit(minIdx, minVal);
+      emit(maxIdx, maxVal);
+    } else {
+      emit(maxIdx, maxVal);
+      emit(minIdx, minVal);
+    }
+    if (b === nBuckets - 1 && lastIdx > minIdx && lastIdx > maxIdx) {
+      emit(lastIdx, lastVal);
+    }
+  }
+}
+
+/**
  * Render Return (Cumulative Wealth or Log-Scale Numeraire Alpha E-Process),
  * Drawdown, or 63d Rolling Sharpe time series. Returns the active plotBox.
  */
@@ -410,9 +506,7 @@ export function renderTimeSeries(
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(xOf(startIdx), yOf(0));
-      for (let i = startIdx; i <= endIdx; i += 1) {
-        ctx.lineTo(xOf(i), yOf(ddAci[i] * 100));
-      }
+      traceSeriesPath(ctx, ddAci, startIdx, endIdx, xOf, yOf, 100, plotW, true);
       ctx.lineTo(xOf(endIdx), yOf(0));
       ctx.closePath();
       ctx.fillStyle = getStrategyColor(shadeId, theme);
@@ -450,19 +544,7 @@ export function renderTimeSeries(
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
-    let started = false;
-    for (let i = startIdx; i <= endIdx; i += 1) {
-      const raw = series[i];
-      if (!Number.isFinite(raw)) continue;
-      const px = xOf(i);
-      const py = yOf(raw * scaleMult);
-      if (!started) {
-        ctx.moveTo(px, py);
-        started = true;
-      } else {
-        ctx.lineTo(px, py);
-      }
-    }
+    traceSeriesPath(ctx, series, startIdx, endIdx, xOf, yOf, scaleMult, plotW, false);
     ctx.stroke();
     ctx.restore();
   });
@@ -902,12 +984,7 @@ export function renderBlendChart(
     ctx.lineWidth = 1.45;
     ctx.globalAlpha = 0.52;
     ctx.beginPath();
-    for (let i = 0; i < length; i += 1) {
-      const px = xOf(i);
-      const py = yOf(comp.cum[i] * 100);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
+    traceSeriesPath(ctx, comp.cum, 0, length - 1, xOf, yOf, 100, plotW, false);
     ctx.stroke();
     ctx.restore();
   });
@@ -919,12 +996,7 @@ export function renderBlendChart(
   ctx.globalAlpha = 0.85;
   ctx.setLineDash([6, 4]);
   ctx.beginPath();
-  for (let i = 0; i < length; i += 1) {
-    const px = xOf(i);
-    const py = yOf(ewCum[i] * 100);
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
+  traceSeriesPath(ctx, ewCum, 0, length - 1, xOf, yOf, 100, plotW, false);
   ctx.stroke();
   ctx.restore();
 
@@ -936,12 +1008,7 @@ export function renderBlendChart(
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   ctx.beginPath();
-  for (let i = 0; i < length; i += 1) {
-    const px = xOf(i);
-    const py = yOf(blendCum[i] * 100);
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
+  traceSeriesPath(ctx, blendCum, 0, length - 1, xOf, yOf, 100, plotW, false);
   ctx.stroke();
   ctx.restore();
   ctx.restore();

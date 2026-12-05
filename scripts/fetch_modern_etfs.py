@@ -1,14 +1,15 @@
-"""Zero-dependency helper to fetch 2019-2026 liquid cross-asset ETF total-return CSVs.
+"""Zero-dependency helper to fetch 2007-2026 liquid cross-asset ETF total-return CSVs.
 
 Downloads split- and dividend-adjusted daily closes from Yahoo Finance's public
 ``v8/finance/chart`` JSON API (default, with ``query1``/``query2`` failover) or Stooq's
 public CSV endpoint (``--source stooq``), pairs them with 3-month U.S. Treasury bill
-yields (``DTB3``) from FRED, intersects exact trading calendars, validates the dataset
-with :meth:`AlignedStockDataset.from_adjusted_csv`, and writes a compact multi-column CSV
+yields (``DTB3`` from FRED with Yahoo ``^IRX`` fallback), intersects exact trading
+calendars with DST-aware exchange dates, validates the dataset with
+:meth:`AlignedStockDataset.from_adjusted_csv`, and writes a compact multi-column CSV
 atomically to ``src/data/CSV/modern_regimes_etfs.csv``.
 
 Usage:
-    python3 scripts/fetch_modern_etfs.py --start-date 2019-01-01
+    python3 scripts/fetch_modern_etfs.py --start-date 2007-01-01
 """
 
 from __future__ import annotations
@@ -26,10 +27,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -171,6 +173,26 @@ def _build_yahoo_chart_url(
     return f"https://{host}/v8/finance/chart/{quoted_symbol}?{query}"
 
 
+def _resolve_yahoo_tz(meta: Mapping[str, Any]) -> tuple[ZoneInfo | None, int]:
+    """Resolve exchange ZoneInfo (DST-aware) or fall back to fixed Yahoo gmtoffset."""
+    raw_offset = meta.get("gmtoffset", 0) if isinstance(meta, Mapping) else 0
+    gmt_offset = int(raw_offset) if isinstance(raw_offset, (int, float)) else 0
+    tz_name = meta.get("exchangeTimezoneName") if isinstance(meta, Mapping) else None
+    if isinstance(tz_name, str) and tz_name.strip():
+        try:
+            return ZoneInfo(tz_name.strip()), gmt_offset
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            pass
+    return None, gmt_offset
+
+
+def _format_yahoo_bar_date(ts: int, tz: ZoneInfo | None, gmt_offset: int) -> str:
+    """Convert a Yahoo daily bar Unix timestamp to its DST-accurate exchange calendar date."""
+    if tz is not None:
+        return datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts + gmt_offset, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
 def _parse_yahoo_chart_json(raw_json: str, ticker: str) -> dict[str, float]:
     """Parse split-/dividend-adjusted daily closes from Yahoo Finance v8 chart JSON."""
     try:
@@ -222,8 +244,7 @@ def _parse_yahoo_chart_json(raw_json: str, ticker: str) -> dict[str, float]:
         raise RuntimeError(f"Missing adjclose/close array in Yahoo payload for {ticker}.")
 
     meta = first.get("meta", {})
-    raw_offset = meta.get("gmtoffset", 0) if isinstance(meta, dict) else 0
-    gmt_offset = int(raw_offset) if isinstance(raw_offset, (int, float)) else 0
+    tz, gmt_offset = _resolve_yahoo_tz(meta if isinstance(meta, Mapping) else {})
 
     prices: dict[str, float] = {}
     for ts, raw_val in zip(timestamps, price_series, strict=False):
@@ -232,9 +253,7 @@ def _parse_yahoo_chart_json(raw_json: str, ticker: str) -> dict[str, float]:
         price = float(raw_val)
         if not math.isfinite(price) or price <= 0.0:
             continue
-        date_str = datetime.fromtimestamp(int(ts) + gmt_offset, tz=timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
+        date_str = _format_yahoo_bar_date(int(ts), tz, gmt_offset)
         prices[date_str] = price
 
     if len(prices) < 2:
@@ -315,7 +334,11 @@ def _parse_fred_dtb3(csv_text: str) -> dict[str, float]:
         val_str = (row.get("DTB3") or "").strip()
         if not date_val or not val_str or val_str == ".":
             continue
-        rates[date_val] = float(val_str)
+        val = float(val_str)
+        if not math.isfinite(val):
+            continue
+        # Clamp tiny negative T-bill prints (e.g. March 2020 -0.02%) to 0.0% floor for Yahoo parity.
+        rates[date_val] = max(0.0, val)
     if not rates:
         raise RuntimeError("No valid FRED DTB3 observations found in downloaded payload.")
     return rates
@@ -372,8 +395,7 @@ def _parse_yahoo_yield_json(raw_json: str, symbol: str = YAHOO_TBILL_SYMBOL) -> 
         raise RuntimeError(f"Missing close/adjclose array in Yahoo yield payload for {symbol}.")
 
     meta = first.get("meta", {})
-    raw_offset = meta.get("gmtoffset", 0) if isinstance(meta, dict) else 0
-    gmt_offset = int(raw_offset) if isinstance(raw_offset, (int, float)) else 0
+    tz, gmt_offset = _resolve_yahoo_tz(meta if isinstance(meta, Mapping) else {})
 
     rates: dict[str, float] = {}
     for ts, raw_val in zip(timestamps, series, strict=False):
@@ -383,9 +405,7 @@ def _parse_yahoo_yield_json(raw_json: str, symbol: str = YAHOO_TBILL_SYMBOL) -> 
         if not math.isfinite(val):
             continue
         # Clamp tiny negative T-bill prints (e.g. March 2020 -0.02%) to 0.0% floor.
-        date_str = datetime.fromtimestamp(int(ts) + gmt_offset, tz=timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
+        date_str = _format_yahoo_bar_date(int(ts), tz, gmt_offset)
         rates[date_str] = max(0.0, val)
 
     if not rates:
@@ -443,11 +463,23 @@ def _align_risk_free_series(
     common_dates: Sequence[str],
     raw_rf: dict[str, float],
 ) -> dict[str, float]:
-    """Align FRED DTB3 / Yahoo ^IRX daily annualized yields via carry-forward + backfill."""
+    """Align FRED DTB3 / Yahoo ^IRX daily annualized yields strictly causally (forward-fill only).
+
+    Refuses to backfill future yields onto earlier dates if ``raw_rf`` starts after
+    ``common_dates[0]``.
+    """
     if not common_dates:
         return {}
     sorted_rf_dates = sorted(raw_rf.keys())
+    if not sorted_rf_dates:
+        raise RuntimeError("Risk-free yield series is empty; cannot align to ETF dates.")
     first_date = common_dates[0]
+    if sorted_rf_dates[0] > first_date:
+        raise RuntimeError(
+            f"Risk-free yield series starts on {sorted_rf_dates[0]}, after earliest ETF date "
+            f"{first_date}; refusing to backfill future yields."
+        )
+
     seed_rate = raw_rf[sorted_rf_dates[0]]
     for rf_d in sorted_rf_dates:
         if rf_d <= first_date:
@@ -464,16 +496,28 @@ def _align_risk_free_series(
     return aligned
 
 
+def _count_existing_csv_rows(csv_path: Path) -> int:
+    """Return number of non-header data rows in an existing CSV file (0 if unreadable)."""
+    try:
+        with csv_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            next(reader, None)  # skip header
+            return sum(1 for row in reader if row)
+    except OSError:
+        return 0
+
+
 def fetch_and_write_modern_etfs(
     *,
     tickers: Sequence[str] = DEFAULT_ETFS,
-    start_date: str = "2019-01-01",
+    start_date: str = "2007-01-01",
     end_date: str | None = None,
     output_path: Path = DEFAULT_OUTPUT_CSV,
     include_fred_rf: bool = True,
     source: Literal["yahoo", "stooq"] = "yahoo",
     rf_source: Literal["auto", "fred", "yahoo"] = "auto",
     request_delay: float = 0.35,
+    force: bool = False,
 ) -> Path:
     """Download, align, validate, and atomically write the cross-asset ETF CSV."""
     if source not in {"yahoo", "stooq"}:
@@ -504,6 +548,14 @@ def fetch_and_write_modern_etfs(
         raise RuntimeError(
             f"Too few common trading dates ({len(common_dates)}) across {clean_tickers}."
         )
+
+    if not force and output_path.is_file():
+        existing_rows = _count_existing_csv_rows(output_path)
+        if len(common_dates) < existing_rows:
+            raise RuntimeError(
+                f"Refusing to shrink existing CSV {output_path} from {existing_rows} rows to "
+                f"{len(common_dates)} rows; pass --force to overwrite."
+            )
 
     req_start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     first_common_dt = datetime.strptime(common_dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -555,6 +607,11 @@ def fetch_and_write_modern_etfs(
                 writer.writerow(row)
             handle.flush()
             os.fsync(handle.fileno())
+        dataset = AlignedStockDataset.from_adjusted_csv(
+            tmp_path,
+            risk_free_column="RF_PCT_ANN" if include_fred_rf else None,
+            risk_free_mode="annual_pct",
+        )
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, output_path)
     except Exception:
@@ -562,11 +619,6 @@ def fetch_and_write_modern_etfs(
             tmp_path.unlink(missing_ok=True)
         raise
 
-    dataset = AlignedStockDataset.from_adjusted_csv(
-        output_path,
-        risk_free_column="RF_PCT_ANN" if include_fred_rf else None,
-        risk_free_mode="annual_pct",
-    )
     print(
         f"Wrote validated dataset {output_path} ({source}, rf={rf_label}): "
         f"{dataset.n_assets} ETFs, {dataset.n_periods} return days "
@@ -577,7 +629,7 @@ def fetch_and_write_modern_etfs(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fetch 2019-2026 liquid cross-asset ETF CSV + 3M T-bill yields."
+        description="Fetch 2007-2026 liquid cross-asset ETF CSV + 3M T-bill yields."
     )
     parser.add_argument(
         "--universe",
@@ -606,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional comma-separated U.S. ETF tickers overriding --universe.",
     )
-    parser.add_argument("--start-date", default="2019-01-01", help="Earliest ISO date to retain.")
+    parser.add_argument("--start-date", default="2007-01-01", help="Earliest ISO date to retain.")
     parser.add_argument("--end-date", default=None, help="Optional latest ISO date to retain.")
     parser.add_argument(
         "--output",
@@ -628,6 +680,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.35,
         help="Polite delay in seconds between ticker requests (default: 0.35).",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting an existing CSV with fewer rows.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     tickers = (
         [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
@@ -644,6 +701,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source=args.source,
         rf_source=args.rf_source,
         request_delay=args.request_delay,
+        force=args.force,
     )
     return 0
 
