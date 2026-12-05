@@ -99,7 +99,8 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert manifest["schema_version"] == BUNDLE_SCHEMA_VERSION
     assert manifest["bps_presets"] == ["0", "10", "25", "50"]
     assert manifest["default_bps"] == "10"
-    assert len(manifest["strategies"]) == 27
+    assert len(manifest["strategies"]) == 28
+    assert "online_schur" in manifest["presets"]["risk"]
     assert len(manifest["presets"]["featured"]) == 8
 
     ds_big = json.loads(written["ds_big.json"].read_text(encoding="utf-8"))
@@ -115,7 +116,7 @@ def test_export_chunked_v3_bundle_payload_budgets_and_invariants(tmp_path: Path)
 
     for bps_key in ("0", "10", "25", "50"):
         snap = ds_big["by_bps"][bps_key]
-        assert len(snap["strategies"]) == 27
+        assert len(snap["strategies"]) == 28
         assert "traces_delta_bps" in snap
         assert "traces_bps" not in snap
         for strat in snap["strategies"]:
@@ -246,6 +247,6 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     assert synth.risk_free_returns is not None
     assert decoded_rf == pytest.approx(list(synth.risk_free_returns), abs=2e-6)
     assert set(ds_modern["by_bps"].keys()) == {"0", "10"}
-    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 27
+    assert len(ds_modern["by_bps"]["10"]["strategies"]) == 28
 
 

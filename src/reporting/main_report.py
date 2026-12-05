@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
 from src.data.json_functions import AlignedStockDataset
+from src.model.hierarchical import OnlineSchurPortfolio
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     CompositeCostLBFTRLPortfolio,
@@ -189,8 +190,8 @@ def build_default_strategies(
     """Build the canonical portfolio strategy suite with output CSV filename keys.
 
     ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
-    the 14 modern v2/v3/v4 OPS, risk-parity, bandit, overlay, and meta-allocator
-    strategies (27 total).
+    the 15 modern v2/v3/v4/v5 OPS, risk-parity, hierarchical Schur, bandit, overlay,
+    and meta-allocator strategies (28 total).
     """
     if suite not in {"all", "legacy"}:
         raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
@@ -387,6 +388,17 @@ def build_default_strategies(
                 shrinkage=0.25,
                 rebalance_every=10,
                 name="online_erc",
+            ),
+        ),
+        (
+            "online_schur",
+            OnlineSchurPortfolio(
+                gamma=0.5,
+                space="corr",
+                ewma_decay=0.5 ** (1.0 / 63.0),
+                shrinkage=0.25,
+                rebalance_every=21,
+                name="online_schur",
             ),
         ),
         (

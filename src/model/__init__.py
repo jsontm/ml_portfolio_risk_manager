@@ -2,6 +2,14 @@
 
 from src.model.epsilon_greedy import EpsilonGreedy, StockHistoryArm
 from src.model.follow_the_regularized_leader import FollowTheRegularizedLeader
+from src.model.hierarchical import (
+    OnlineHRPPortfolio,
+    OnlineMDPPortfolio,
+    OnlineSchurPortfolio,
+    solve_mdp,
+    solve_schur_allocation,
+    ward_seriation_order,
+)
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     CompositeCostLBFTRLPortfolio,
@@ -57,6 +65,9 @@ __all__ = [
     "MultiScaleDiscountedLBFTRLPortfolio",
     "OnlineERCPortfolio",
     "OnlineFeatureExtractor",
+    "OnlineHRPPortfolio",
+    "OnlineMDPPortfolio",
+    "OnlineSchurPortfolio",
     "PortfolioStrategy",
     "RiskManagedPortfolio",
     "SimplexFTRLPortfolio",
@@ -70,5 +81,8 @@ __all__ = [
     "project_l1_euclidean_no_trade",
     "project_l1_kl_no_trade",
     "project_simplex",
+    "solve_mdp",
+    "solve_schur_allocation",
     "solve_spinu_erc",
+    "ward_seriation_order",
 ]
