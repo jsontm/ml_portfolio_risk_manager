@@ -10,6 +10,7 @@ import {
   renderAllocationStacked,
   renderBlendChart,
   renderBootstrapFanChart,
+  renderCorrAndPbo,
   renderEulerRiskBudget,
   renderFrontier,
   renderTimeSeries,
@@ -27,6 +28,7 @@ import {
 } from "./js/math.js";
 import {
   bindQuantLabEvents,
+  buildCorrPboTooltipHtml,
   buildQuantLabTooltipHtml,
   computeQuantLabData,
   createQuantLabState,
@@ -62,6 +64,8 @@ const state = {
   hoverIndex: null,
   hoverFrontierId: null,
   hoverEulerIdx: null,
+  hoverHeatmapCell: null,
+  hoverHistBin: null,
   zoomRange: null, // [startIdx, endIdx]
   dragStartX: null,
   dragCurrentX: null,
@@ -69,7 +73,9 @@ const state = {
   sortAsc: false,
   frontierPoints: [],
   eulerRows: [],
+  corrPboHit: null,
   plotBox: null,
+  shareFlashTimer: null,
   quantLab: createQuantLabState(),
 };
 
@@ -84,6 +90,7 @@ const dom = {
   regimePresets: document.getElementById("regime-presets"),
   resetZoomBtn: document.getElementById("reset-zoom-btn"),
   interactionHint: document.getElementById("interaction-hint"),
+  shareLinkBtn: document.getElementById("share-link-btn"),
   kpiBestReturn: document.getElementById("kpi-best-return"),
   kpiBestReturnSub: document.getElementById("kpi-best-return-sub"),
   kpiBestSharpe: document.getElementById("kpi-best-sharpe"),
@@ -108,6 +115,8 @@ const dom = {
   qlStressSelect: document.getElementById("ql-stress-select"),
   qlBlockSelect: document.getElementById("ql-block-select"),
   qlReseedBtn: document.getElementById("ql-reseed-btn"),
+  qlCorrActions: document.getElementById("ql-corr-actions"),
+  qlPboScope: document.getElementById("ql-pbo-scope"),
   qlReadout: document.getElementById("ql-readout"),
   chartStage: document.getElementById("chart-stage"),
   canvas: document.getElementById("main-chart"),
@@ -356,6 +365,7 @@ function applyRegimePreset(preset) {
     }
   }
   state.quantLab.bootCacheKey = null;
+  state.quantLab.corrPboCacheKey = null;
   renderRegimePresets();
   if (state.view === "quant_lab") {
     renderQuantLab(false);
@@ -464,6 +474,7 @@ function renderChips() {
         state.visible.add(s.id);
       }
       state.activePreset = null;
+      state.quantLab.corrPboCacheKey = null;
       renderChips();
       renderChart();
     });
@@ -639,6 +650,10 @@ function renderQuantLab(rebuildControls = false) {
   const ds = getCurrentDataset();
   if (!ds || !state.manifest) return;
   if (rebuildControls) {
+    state.hoverIndex = null;
+    state.hoverHeatmapCell = null;
+    state.hoverHistBin = null;
+    dom.tooltip.classList.add("hidden");
     renderQuantLabControls(state.quantLab, {
       dom,
       manifest: state.manifest,
@@ -646,15 +661,22 @@ function renderQuantLab(rebuildControls = false) {
       onUpdate: (rebuild) => renderQuantLab(rebuild),
     });
   }
+  if (state.view === "quant_lab") {
+    dom.interactionHint.textContent =
+      state.quantLab.subMode === "corr_pbo"
+        ? "Hover matrix cells for ρ · Hover bars for logit counts"
+        : "Adjust sliders or block length · Regime presets apply live";
+  }
   computeQuantLabData(state.quantLab, {
     ds,
     bps: state.bps,
     zoomRange: state.zoomRange,
     manifest: state.manifest,
+    visible: state.visible,
     getTrace: getDecodedTrace,
     rfDaily: getRiskFreeDaily(ds.id),
   });
-  renderQuantLabReadout(state.quantLab, dom);
+  renderQuantLabReadout(state.quantLab, dom, state.strategyMetaById);
   renderChart();
   requestAnimationFrame(notifyParentHeight);
 }
@@ -666,6 +688,7 @@ function renderChart() {
 
   const { ctx, width, height } = setupCanvas(dom.chartStage, dom.canvas);
   ctx.clearRect(0, 0, width, height);
+  state.corrPboHit = null;
 
   if (state.view === "frontier") {
     state.plotBox = null;
@@ -703,6 +726,15 @@ function renderChart() {
         strategyMetaById: state.strategyMetaById,
         theme: state.theme,
         hoverIndex: state.hoverIndex,
+      });
+    } else if (state.quantLab.subMode === "corr_pbo") {
+      state.plotBox = null;
+      state.corrPboHit = renderCorrAndPbo(ctx, width, height, {
+        corrData: state.quantLab.lastCorr,
+        pboData: state.quantLab.lastPbo,
+        theme: state.theme,
+        hoverHeatmapCell: state.hoverHeatmapCell,
+        hoverHistBin: state.hoverHistBin,
       });
     } else {
       const startIdx = state.quantLab.lastBlend
@@ -975,6 +1007,259 @@ function updateQuantLabTooltip(clientX, clientY) {
   positionTooltip(clientX, clientY);
 }
 
+function updateCorrPboTooltip(clientX, clientY) {
+  const html = buildCorrPboTooltipHtml(state.quantLab, {
+    strategyMetaById: state.strategyMetaById,
+    theme: state.theme,
+    hoverHeatmapCell: state.hoverHeatmapCell,
+    hoverHistBin: state.hoverHistBin,
+    corrPboHit: state.corrPboHit,
+  });
+  if (!html) {
+    dom.tooltip.classList.add("hidden");
+    return;
+  }
+  dom.tooltip.innerHTML = html;
+  dom.tooltip.classList.remove("hidden");
+  positionTooltip(clientX, clientY);
+}
+
+function buildShareUrl() {
+  const url = new URL(window.location.href);
+  url.hash = "";
+  const p = new URLSearchParams();
+  p.set("dataset", state.dataset);
+  p.set("bps", state.bps);
+  p.set("view", state.view);
+
+  if (state.activeRegime && state.activeRegime !== "full") {
+    p.set("regime", state.activeRegime);
+  }
+  if (state.view === "returns" && state.returnMode !== "wealth") {
+    p.set("retmode", state.returnMode);
+  }
+  if (
+    state.activePreset &&
+    state.activePreset !== "featured" &&
+    state.view !== "table" &&
+    state.view !== "weights"
+  ) {
+    p.set("preset", state.activePreset);
+  }
+  if (state.view === "weights") {
+    p.set("alloc", state.allocStrategy);
+    if (state.allocMode === "euler") {
+      p.set("allocmode", "euler");
+    }
+  }
+  if (state.view === "quant_lab") {
+    const ql = state.quantLab;
+    p.set("ql", ql.subMode);
+    if (ql.subMode === "blend") {
+      p.set("rebal", ql.rebalMode);
+      p.set(
+        "blend",
+        ql.slots.map((s) => `${s.id}:${Math.round(s.rawWeight)}`).join(","),
+      );
+    } else if (ql.subMode === "stress") {
+      p.set("target", ql.stressTarget);
+      p.set("block", String(ql.meanBlockLength));
+      p.set("seed", String(ql.seed));
+      if (ql.stressTarget === "__blend__") {
+        p.set("rebal", ql.rebalMode);
+        p.set(
+          "blend",
+          ql.slots.map((s) => `${s.id}:${Math.round(s.rawWeight)}`).join(","),
+        );
+      }
+    } else if (ql.subMode === "corr_pbo") {
+      p.set("matrix", ql.matrixMode);
+      p.set("scope", ql.pboScope);
+    }
+  }
+  // Explicitly omit embed=1 so shared links always open in full standalone mode
+  url.search = p.toString();
+  return url.toString();
+}
+
+async function copyShareUrl() {
+  const shareUrl = buildShareUrl();
+  if (dom.shareLinkBtn) {
+    dom.shareLinkBtn.dataset.lastUrl = shareUrl;
+  }
+  // Never mutate iframe history when embedded inside a host portfolio page
+  if (!state.isEmbed && window.history && typeof window.history.replaceState === "function") {
+    try {
+      window.history.replaceState(null, "", shareUrl);
+    } catch {
+      // Ignore SecurityError on opaque origins
+    }
+  }
+
+  let copied = false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = shareUrl;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.appendChild(ta);
+      ta.select();
+      copied = document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch {
+      copied = false;
+    }
+  }
+
+  if (dom.shareLinkBtn) {
+    if (state.shareFlashTimer) clearTimeout(state.shareFlashTimer);
+    dom.shareLinkBtn.textContent = copied ? "Copied!" : "Link Ready";
+    dom.shareLinkBtn.classList.add("is-copied");
+    state.shareFlashTimer = setTimeout(() => {
+      dom.shareLinkBtn.textContent = "Share";
+      dom.shareLinkBtn.classList.remove("is-copied");
+      state.shareFlashTimer = null;
+    }, 1800);
+  }
+}
+
+function parseBlendParam(raw, validIds) {
+  if (!raw || typeof raw !== "string" || raw.length > 220) return null;
+  const parts = raw.split(",");
+  if (parts.length < 2 || parts.length > 4) return null;
+  const parsed = [];
+  let sum = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const pair = parts[i].split(":");
+    if (pair.length !== 2) return null;
+    const id = pair[0].trim();
+    const wNum = Number(pair[1].trim());
+    if (!validIds.has(id) || !Number.isFinite(wNum) || wNum < 0 || wNum > 100) {
+      return null;
+    }
+    const cleanW = Math.round(wNum);
+    sum += cleanW;
+    parsed.push({ id, rawWeight: cleanW });
+  }
+  return sum > 0 ? parsed : null;
+}
+
+function applySanitizedUrlParams(params) {
+  const validStratIds = new Set(state.manifest.strategies.map((s) => s.id));
+
+  state.dataset = state.manifest.default_dataset || "big";
+  const dsParam = params.get("dataset");
+  if (dsParam && Object.prototype.hasOwnProperty.call(state.manifest.datasets, dsParam)) {
+    state.dataset = dsParam;
+  }
+
+  state.bps = state.manifest.default_bps || "10";
+  const bpsParam = params.get("bps");
+  if (bpsParam && state.manifest.bps_presets.includes(bpsParam)) {
+    state.bps = bpsParam;
+  }
+
+  const presetParam = params.get("preset");
+  if (
+    presetParam &&
+    Object.prototype.hasOwnProperty.call(state.manifest.presets, presetParam)
+  ) {
+    state.activePreset = presetParam;
+    state.visible = new Set(state.manifest.presets[presetParam]);
+  } else {
+    state.activePreset = "featured";
+    state.visible = new Set(
+      state.manifest.presets.featured ||
+        state.manifest.strategies.slice(0, 8).map((s) => s.id),
+    );
+  }
+
+  const retModeParam = params.get("retmode");
+  if (retModeParam === "eprocess" || retModeParam === "wealth") {
+    state.returnMode = retModeParam;
+  }
+
+  const allocParam = params.get("alloc");
+  if (allocParam && validStratIds.has(allocParam)) {
+    state.allocStrategy = allocParam;
+  }
+
+  const allocModeParam = params.get("allocmode");
+  if (allocModeParam === "euler" || allocModeParam === "weights") {
+    state.allocMode = allocModeParam;
+  }
+
+  const qlParam = params.get("ql");
+  if (qlParam === "blend" || qlParam === "stress" || qlParam === "corr_pbo") {
+    state.quantLab.subMode = qlParam;
+  }
+
+  const rebalParam = params.get("rebal");
+  if (rebalParam === "daily_rebal" || rebalParam === "buy_and_hold") {
+    state.quantLab.rebalMode = rebalParam;
+  }
+
+  const blendParsed = parseBlendParam(params.get("blend"), validStratIds);
+  if (blendParsed) {
+    state.quantLab.slots = blendParsed;
+  }
+
+  const targetParam = params.get("target");
+  if (targetParam === "__blend__" || (targetParam && validStratIds.has(targetParam))) {
+    state.quantLab.stressTarget = targetParam;
+  }
+
+  const blockParam = params.get("block");
+  if (blockParam === "5" || blockParam === "10" || blockParam === "20") {
+    state.quantLab.meanBlockLength = Number(blockParam);
+  }
+
+  const seedParam = params.get("seed");
+  if (seedParam && /^\d{1,10}$/.test(seedParam)) {
+    const seedVal = Number(seedParam);
+    if (Number.isSafeInteger(seedVal) && seedVal >= 0 && seedVal <= 0xffffffff) {
+      state.quantLab.seed = seedVal >>> 0;
+    }
+  }
+
+  const matrixParam = params.get("matrix");
+  if (matrixParam === "preset" || matrixParam === "all") {
+    state.quantLab.matrixMode = matrixParam;
+  }
+
+  const scopeParam = params.get("scope");
+  if (
+    scopeParam === "all_non_bench" ||
+    scopeParam === "active_preset" ||
+    scopeParam === "fully_invested"
+  ) {
+    state.quantLab.pboScope = scopeParam;
+  }
+
+  const viewParam = params.get("view");
+  const validViews = new Set([
+    "returns",
+    "drawdown",
+    "rolling_sharpe",
+    "weights",
+    "frontier",
+    "table",
+    "quant_lab",
+  ]);
+  return viewParam && validViews.has(viewParam) ? viewParam : "returns";
+}
+
 async function ensureDatasetLoaded(dsId) {
   if (state.datasetCache.has(dsId)) return state.datasetCache.get(dsId);
   const meta = state.manifest.datasets[dsId];
@@ -1044,6 +1329,8 @@ async function setView(nextView) {
   state.hoverIndex = null;
   state.hoverFrontierId = null;
   state.hoverEulerIdx = null;
+  state.hoverHeatmapCell = null;
+  state.hoverHistBin = null;
   dom.tooltip.classList.add("hidden");
 
   document.querySelectorAll("[data-view]").forEach((btn) => {
@@ -1082,7 +1369,9 @@ async function setView(nextView) {
         ? "Hover asset bars for causal Weight vs. signed Euler RC"
         : "Hover timeline to inspect weekly weights"
       : isQuantLab
-        ? "Adjust sliders or block length · Regime presets apply live"
+        ? state.quantLab.subMode === "corr_pbo"
+          ? "Hover matrix cells for ρ · Hover bars for logit counts"
+          : "Adjust sliders or block length · Regime presets apply live"
         : isTimeSeries
           ? "Drag to zoom · Double-click to reset"
           : "Hover any bubble to inspect risk, DSR & E-Val";
@@ -1113,7 +1402,10 @@ function setBps(nextBps) {
   state.hoverIndex = null;
   state.hoverFrontierId = null;
   state.hoverEulerIdx = null;
+  state.hoverHeatmapCell = null;
+  state.hoverHistBin = null;
   state.quantLab.bootCacheKey = null;
+  state.quantLab.corrPboCacheKey = null;
   dom.tooltip.classList.add("hidden");
 
   document.querySelectorAll("[data-bps]").forEach((btn) => {
@@ -1140,7 +1432,10 @@ async function setDataset(nextDs) {
   state.hoverIndex = null;
   state.hoverFrontierId = null;
   state.hoverEulerIdx = null;
+  state.hoverHeatmapCell = null;
+  state.hoverHistBin = null;
   state.quantLab.bootCacheKey = null;
+  state.quantLab.corrPboCacheKey = null;
   dom.tooltip.classList.add("hidden");
   dom.resetZoomBtn.classList.add("hidden");
 
@@ -1201,6 +1496,7 @@ function bindEvents() {
       if (state.manifest && state.manifest.presets[preset]) {
         state.activePreset = preset;
         state.visible = new Set(state.manifest.presets[preset]);
+        state.quantLab.corrPboCacheKey = null;
         renderChips();
         renderChart();
       }
@@ -1234,10 +1530,17 @@ function bindEvents() {
     });
   }
 
+  if (dom.shareLinkBtn) {
+    dom.shareLinkBtn.addEventListener("click", () => {
+      copyShareUrl();
+    });
+  }
+
   dom.resetZoomBtn.addEventListener("click", () => {
     state.zoomRange = null;
     state.activeRegime = "full";
     state.quantLab.bootCacheKey = null;
+    state.quantLab.corrPboCacheKey = null;
     dom.resetZoomBtn.classList.add("hidden");
     renderRegimePresets();
     if (state.view === "quant_lab") {
@@ -1282,6 +1585,43 @@ function bindEvents() {
         renderChart();
       }
       updateEulerTooltip(hit, evt.clientX, evt.clientY);
+      return;
+    }
+
+    if (state.view === "quant_lab" && state.quantLab.subMode === "corr_pbo") {
+      let nextCell = null;
+      let nextBin = null;
+      const hit = state.corrPboHit;
+      if (hit && hit.heatmap) {
+        const hm = hit.heatmap;
+        if (
+          x >= hm.x &&
+          x < hm.x + hm.size &&
+          y >= hm.y &&
+          y < hm.y + hm.size
+        ) {
+          const c = Math.min(hm.m - 1, Math.max(0, Math.floor((x - hm.x) / hm.cellSize)));
+          const r = Math.min(hm.m - 1, Math.max(0, Math.floor((y - hm.y) / hm.cellSize)));
+          nextCell = { r, c };
+        }
+      }
+      if (!nextCell && hit && Array.isArray(hit.histBars)) {
+        const foundBar = hit.histBars.find(
+          (b) => x >= b.x && x < b.x + b.w && y >= b.y && y <= b.y + b.h,
+        );
+        if (foundBar) nextBin = foundBar.idx;
+      }
+
+      const cellChanged =
+        (nextCell?.r ?? -1) !== (state.hoverHeatmapCell?.r ?? -1) ||
+        (nextCell?.c ?? -1) !== (state.hoverHeatmapCell?.c ?? -1);
+      const binChanged = nextBin !== state.hoverHistBin;
+      if (cellChanged || binChanged) {
+        state.hoverHeatmapCell = nextCell;
+        state.hoverHistBin = nextBin;
+        renderChart();
+      }
+      updateCorrPboTooltip(evt.clientX, evt.clientY);
       return;
     }
 
@@ -1344,6 +1684,7 @@ function bindEvents() {
         state.zoomRange = [nextStart, nextEnd];
         state.activeRegime = null;
         state.quantLab.bootCacheKey = null;
+        state.quantLab.corrPboCacheKey = null;
         dom.resetZoomBtn.classList.remove("hidden");
         renderRegimePresets();
       }
@@ -1356,6 +1697,7 @@ function bindEvents() {
       state.zoomRange = null;
       state.activeRegime = "full";
       state.quantLab.bootCacheKey = null;
+      state.quantLab.corrPboCacheKey = null;
       dom.resetZoomBtn.classList.add("hidden");
       renderRegimePresets();
       if (state.view === "quant_lab") {
@@ -1371,6 +1713,8 @@ function bindEvents() {
     state.hoverIndex = null;
     state.hoverFrontierId = null;
     state.hoverEulerIdx = null;
+    state.hoverHeatmapCell = null;
+    state.hoverHistBin = null;
     dom.tooltip.classList.add("hidden");
     renderChart();
   });
@@ -1427,39 +1771,40 @@ async function init() {
       onUpdate: (rebuild) => renderQuantLab(rebuild),
     });
 
-    state.dataset = state.manifest.default_dataset || "big";
-    const dsParam = params.get("dataset");
-    if (dsParam && state.manifest.datasets[dsParam]) {
-      state.dataset = dsParam;
-    }
-
-    state.bps = state.manifest.default_bps || "10";
-    const bpsParam = params.get("bps");
-    if (bpsParam && state.manifest.bps_presets.includes(bpsParam)) {
-      state.bps = bpsParam;
-    }
-
-    state.visible = new Set(
-      state.manifest.presets.featured ||
-        state.manifest.strategies.slice(0, 8).map((s) => s.id),
-    );
-
-    const viewParam = params.get("view");
-    const validViews = new Set([
-      "returns",
-      "drawdown",
-      "rolling_sharpe",
-      "weights",
-      "frontier",
-      "table",
-      "quant_lab",
-    ]);
-    const initialView =
-      viewParam && validViews.has(viewParam) ? viewParam : "returns";
+    const initialView = applySanitizedUrlParams(params);
+    const regimeParam = params.get("regime");
 
     renderManifestControls();
+    // Sync toggle button aria states for URL-restored returnMode and allocMode
+    dom.returnModeGroup.querySelectorAll("[data-return-mode]").forEach((btn) => {
+      btn.setAttribute(
+        "aria-checked",
+        String(btn.getAttribute("data-return-mode") === state.returnMode),
+      );
+    });
+    if (dom.allocModeGroup) {
+      dom.allocModeGroup.querySelectorAll("[data-alloc-mode]").forEach((btn) => {
+        btn.setAttribute(
+          "aria-checked",
+          String(btn.getAttribute("data-alloc-mode") === state.allocMode),
+        );
+      });
+    }
+
     await setDataset(state.dataset);
     await setView(initialView);
+
+    if (regimeParam && regimeParam !== "full") {
+      const ds = getCurrentDataset();
+      const matched =
+        ds && Array.isArray(ds.regime_presets)
+          ? ds.regime_presets.find((r) => r.id === regimeParam)
+          : null;
+      if (matched) {
+        applyRegimePreset(matched);
+      }
+    }
+
     notifyParentHeight();
   } catch (err) {
     dom.loading.textContent = `Unable to load backtest data (${err.message}).`;

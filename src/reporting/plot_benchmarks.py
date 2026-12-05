@@ -41,6 +41,7 @@ FAMILY_COLORS: dict[str, str] = {
 FRONTIER_PRIORITY_STRATEGIES: tuple[str, ...] = (
     "composite_lb_ftrl",
     "dynamic_lb_ftrl",
+    "online_schur",
     "online_erc",
     "vb_ftrl",
     "aci_cvar_eg",
@@ -366,7 +367,8 @@ def plot_cumulative_returns(
         ("composite_lb_ftrl", "#be123c", "-", 2.35, 0.98),
         ("dynamic_lb_ftrl", "#db2777", "-.", 2.15, 0.96),
         ("vb_ftrl", "#4f46e5", "-", 2.15, 0.95),
-        ("online_erc", "#0891b2", "-", 2.15, 0.95),
+        ("online_schur", "#b45309", "-", 2.2, 0.96),
+        ("online_erc", "#0891b2", "-", 2.05, 0.92),
         ("fixed_share_adahedge", "#7e22ce", "-", 2.05, 0.94),
         ("exponentiated_gradient", "#2563eb", "-", 1.9, 0.88),
         ("risk_managed_eg", "#059669", "-", 2.0, 0.92),
@@ -485,7 +487,8 @@ def plot_drawdowns(
     dd_candidates: list[tuple[str, str, str, float]] = [
         ("equal_weight", "#1e293b", "--", 2.0),
         ("composite_lb_ftrl", "#be123c", "-", 1.65),
-        ("online_erc", "#0891b2", "-.", 2.0),
+        ("online_schur", "#b45309", "-", 2.05),
+        ("online_erc", "#0891b2", "-.", 1.95),
         ("fixed_share_adahedge", "#7e22ce", "-", 1.85),
         ("risk_managed_eg", "#059669", "-", 2.15),
         ("aci_cvar_eg", "#0d9488", "-", 2.35),
@@ -538,6 +541,7 @@ def plot_drawdowns(
         for key, disp in (
             ("aci_cvar_eg", "ACI-CVaR EG "),
             ("risk_managed_eg", "Risk-Mgd EG "),
+            ("online_schur", "Online Schur"),
             ("online_erc", "Online ERC  "),
             ("fixed_share_adahedge", "FS-AdaHedge "),
             ("equal_weight", "Equal-Weight"),
@@ -857,6 +861,7 @@ def plot_metrics_and_turnover_breakdown(
         for must_have in (
             "composite_lb_ftrl",
             "dynamic_lb_ftrl",
+            "online_schur",
             "online_erc",
             "aci_cvar_eg",
             "equal_weight",

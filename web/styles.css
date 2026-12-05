@@ -409,6 +409,26 @@ body.is-embed .explorer-panel {
   color: var(--accent-contrast);
 }
 
+.share-btn {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  transition: background-color 140ms ease, border-color 140ms ease,
+    color 140ms ease;
+}
+
+.share-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.share-btn.is-copied {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--positive);
+}
+
 /* Single-strategy allocation controls */
 .allocation-controls {
   display: flex;
@@ -709,6 +729,15 @@ body.is-embed .explorer-panel {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ql-stat-info {
+  cursor: help;
+}
+
+.ql-stat-info .ql-stat-label {
+  text-decoration: underline dotted var(--border-strong);
+  text-underline-offset: 2px;
 }
 
 .preset-label {
