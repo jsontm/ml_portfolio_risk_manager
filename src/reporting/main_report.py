@@ -45,6 +45,11 @@ from src.reporting.metrics import (
     run_portfolio_backtest,
     simulate_random_choice_baseline,
 )
+from src.reporting.overfitting import (
+    compute_cscv_pbo,
+    compute_min_btl,
+    compute_return_moments,
+)
 from src.reporting.report_helpers import (
     write_backtest_csv,
     write_epsilon_sweep_csv,
@@ -157,6 +162,7 @@ class DatasetBenchmarkReport:
     execution_lag: int = 0
     include_cash_asset: bool = False
     cost_model: CostModel | None = None
+    pbo_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -178,6 +184,8 @@ class DatasetBenchmarkReport:
         }
         if self.cost_model is not None and not self.cost_model.is_linear_only:
             payload["cost_model"] = self.cost_model.to_dict()
+        if self.pbo_report is not None:
+            payload["pbo_report"] = self.pbo_report
         return payload
 
 
@@ -557,6 +565,7 @@ def run_dataset_benchmark(
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
     write_outputs: bool = True,
+    include_pbo: bool = False,
 ) -> DatasetBenchmarkReport:
     """Run all canonical strategies and baselines on a calendar-aligned dataset."""
     dataset = load_named_dataset(
@@ -627,6 +636,50 @@ def run_dataset_benchmark(
         benchmark_name="equal_weight",
     )
 
+    pbo_payload: dict[str, Any] | None = None
+    if include_pbo:
+        non_ew_results = [r for r in ordered_results if r.strategy_name != "equal_weight"]
+        non_ew_metrics = [m for m in metrics_list if m.strategy_name != "equal_weight"]
+        if len(non_ew_results) >= 2 and dataset.n_periods >= 200:
+            cscv = compute_cscv_pbo(
+                {r.strategy_name: r.net_returns for r in non_ew_results},
+                risk_free_returns=dataset.risk_free_returns,
+                n_blocks=10,
+                min_obs=200,
+            )
+            top_metric = max(non_ew_metrics, key=lambda m: m.sharpe_ratio)
+            top_result = next(
+                r for r in non_ew_results if r.strategy_name == top_metric.strategy_name
+            )
+            skew, ex_kurt, ac1 = compute_return_moments(
+                top_result.net_returns,
+                risk_free_returns=dataset.risk_free_returns,
+            )
+            min_btl = compute_min_btl(
+                top_metric.sharpe_ratio,
+                n_trials=len(non_ew_results),
+                effective_trials=top_metric.effective_trials,
+                observed_years=float(dataset.n_periods) / 252.0,
+                skewness=skew,
+                excess_kurtosis=ex_kurt,
+                ac1=ac1,
+            )
+            pbo_payload = {
+                "cscv": cscv.to_dict(),
+                "top_strategy": top_metric.strategy_name,
+                "min_btl": min_btl.to_dict(),
+            }
+        else:
+            pbo_payload = {
+                "cscv": None,
+                "top_strategy": None,
+                "min_btl": None,
+                "skipped_reason": (
+                    f"Insufficient observations ({dataset.n_periods} < 200) or strategies "
+                    f"({len(non_ew_results)} < 2) for reliable S=10 CSCV PBO."
+                ),
+            }
+
     # Epsilon-greedy multi-epsilon sweep CSV
     sweep_results: list[tuple[float, BacktestResult]] = []
     for offset, eps in enumerate(EPSILON_SWEEP_VALUES):
@@ -669,6 +722,7 @@ def run_dataset_benchmark(
         execution_lag=execution_lag,
         include_cash_asset=include_cash_asset,
         cost_model=cost_model,
+        pbo_report=pbo_payload,
     )
 
 
@@ -687,6 +741,7 @@ def run_benchmark_suite(
     output_dir: Path | str | None = DEFAULT_OUTPUT_DIR,
     max_entries: int | None = None,
     write_outputs: bool = True,
+    include_pbo: bool = False,
 ) -> dict[str, Any]:
     """Run benchmarks over selected datasets and optionally persist ``summary_report.json``."""
     names = (
@@ -709,6 +764,7 @@ def run_benchmark_suite(
             output_dir=output_dir,
             max_entries=max_entries,
             write_outputs=write_outputs,
+            include_pbo=include_pbo,
         )
         for name in names
     ]
