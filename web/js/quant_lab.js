@@ -102,11 +102,12 @@ function selectPboStrategyIds(pboScope, manifest, visible) {
         (s) =>
           s.id !== "equal_weight" &&
           s.family !== "Risk-Managed" &&
-          s.family !== "Conformal Risk",
+          s.family !== "Conformal Risk" &&
+          s.family !== "Trend & Regime",
       )
       .map((s) => s.id);
   }
-  // Default: "all_non_bench" (all 27 non-benchmark strategies)
+  // Default: "all_non_bench" (all non-benchmark strategies)
   return manifest.strategies
     .filter((s) => s.id !== "equal_weight")
     .map((s) => s.id);

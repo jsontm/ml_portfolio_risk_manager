@@ -36,6 +36,7 @@ from src.model.portfolio_oco import (
     SimplexFTRLPortfolio,
 )
 from src.model.risk_parity import OnlineERCPortfolio
+from src.model.signals import OnlineTSMOMPortfolio
 from src.reporting.metrics import (
     BacktestResult,
     CostModel,
@@ -118,7 +119,7 @@ def load_named_dataset(
         if not csv_path.is_file():
             raise FileNotFoundError(
                 f"Modern ETF CSV dataset not found at {csv_path}. "
-                "Generate it with `python3 scripts/fetch_modern_etfs.py --start-date 2019-01-01`."
+                "Generate it with `python3 scripts/fetch_modern_etfs.py --start-date 2007-01-01`."
             )
         rf_col = "RF_PCT_ANN" if _csv_has_column(csv_path, "RF_PCT_ANN") else None
         return AlignedStockDataset.from_adjusted_csv(
@@ -198,8 +199,8 @@ def build_default_strategies(
     """Build the canonical portfolio strategy suite with output CSV filename keys.
 
     ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
-    the 15 modern v2/v3/v4/v5 OPS, risk-parity, hierarchical Schur, bandit, overlay,
-    and meta-allocator strategies (28 total).
+    the 16 modern v2-v6 OPS, risk-parity, hierarchical Schur, time-series momentum,
+    bandit, overlay, and meta-allocator strategies (29 total).
     """
     if suite not in {"all", "legacy"}:
         raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
@@ -407,6 +408,20 @@ def build_default_strategies(
                 shrinkage=0.25,
                 rebalance_every=21,
                 name="online_schur",
+            ),
+        ),
+        (
+            "tsmom_vol_scaled",
+            OnlineTSMOMPortfolio(
+                horizons=(21, 63, 126, 252),
+                vol_half_life=63.0,
+                target_annual_vol=0.12,
+                signal_scale=1.5,
+                min_obs=21,
+                rebalance_every=5,
+                trade_smoothing=0.25,
+                max_weight=0.35,
+                name="tsmom_vol_scaled",
             ),
         ),
         (
