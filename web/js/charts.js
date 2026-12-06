@@ -2148,3 +2148,263 @@ export function renderCorrAndPbo(
 
   return { heatmap: heatmapHit, histBars };
 }
+
+/**
+ * Multi-Regime Crisis Scorecard renderer for Quant Lab v3 (`Shocks` sub-tab).
+ * Draws grouped vertical bars comparing Active Custom Blend, Equal-Weight, and
+ * regime-aware strategies side-by-side across every non-full regime preset on
+ * Net Return %, Max Drawdown %, or Excess Sharpe.
+ */
+export function renderShockReplay(
+  ctx,
+  width,
+  height,
+  { shocksData, metric = "ret", theme, hoverShockBar = null },
+) {
+  const fontMono = cssVar("--font-mono");
+  const fontSans = cssVar("--font-sans");
+  const textPrimary = cssVar("--text-primary");
+  const textSecondary = cssVar("--text-secondary");
+  const textMuted = cssVar("--text-muted");
+  const accentColor = cssVar("--accent");
+  const borderSubtle = cssVar("--border-subtle");
+  const { grid: gridColor, zero: zeroColor, axisText } = gridColors(theme);
+
+  if (!shocksData || !shocksData.valid || !shocksData.regimes.length) {
+    ctx.save();
+    ctx.fillStyle = textMuted;
+    ctx.font = `500 12px ${fontSans}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      shocksData?.reason || "No shock regimes available for this dataset.",
+      width * 0.5,
+      height * 0.5,
+    );
+    ctx.restore();
+    return [];
+  }
+
+  const strategies = shocksData.strategies;
+  const regimes = shocksData.regimes;
+  const nReg = regimes.length;
+  const nStrat = strategies.length;
+
+  const valueOf = (entry) => {
+    if (metric === "dd") return -entry.maxDrawdown * 100;
+    if (metric === "sharpe") return entry.sharpe;
+    return entry.netReturn * 100;
+  };
+  const fmtTick = (v) => {
+    if (metric === "sharpe") return v.toFixed(1);
+    const sign = v > 0 && metric === "ret" ? "+" : "";
+    return `${sign}${Math.round(v)}%`;
+  };
+  const colorOf = (stratId) =>
+    stratId === "__blend__" ? accentColor : getStrategyColor(stratId, theme);
+
+  // Top compact strategy legend row
+  const legendY = 14;
+  ctx.save();
+  ctx.font = `500 10px ${fontSans}`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  let curX = 16;
+  const maxLegendX = width - 16;
+  strategies.forEach((st) => {
+    const labelW = ctx.measureText(st.shortLabel).width;
+    const itemW = 14 + labelW + 14;
+    if (curX + itemW > maxLegendX) return;
+    const col = colorOf(st.id);
+    if (st.id === "equal_weight") {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(curX, legendY);
+      ctx.lineTo(curX + 10, legendY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.roundRect(curX, legendY - 4, 9, 8, 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = st.id === "__blend__" ? textPrimary : textSecondary;
+    ctx.fillText(st.shortLabel, curX + 13, legendY);
+    curX += itemW;
+  });
+  ctx.restore();
+
+  const pad = { top: 34, right: 18, bottom: 44, left: 56 };
+  const plotW = Math.max(120, width - pad.left - pad.right);
+  const plotH = Math.max(110, height - pad.top - pad.bottom);
+
+  let rawMin = 0;
+  let rawMax = 0;
+  regimes.forEach((rObj) => {
+    rObj.entries.forEach((e) => {
+      const v = valueOf(e);
+      if (v < rawMin) rawMin = v;
+      if (v > rawMax) rawMax = v;
+    });
+  });
+
+  let yMin;
+  let yMax;
+  if (metric === "dd") {
+    yMax = 0;
+    yMin = Math.min(-10, rawMin * 1.14);
+  } else {
+    const span = Math.max(metric === "sharpe" ? 1.0 : 12.0, rawMax - rawMin);
+    yMin = rawMin < 0 ? rawMin - span * 0.12 : 0;
+    yMax = rawMax > 0 ? rawMax + span * 0.14 : span * 0.2;
+  }
+
+  const ticks = niceTicks(yMin, yMax, 5);
+  yMin = Math.min(yMin, ticks[0]);
+  yMax = Math.max(yMax, ticks[ticks.length - 1]);
+  const yOf = (v) => pad.top + ((yMax - v) / Math.max(1e-9, yMax - yMin)) * plotH;
+  const zeroY = yOf(0);
+
+  // Alternating regime band shading
+  const groupW = plotW / nReg;
+  ctx.save();
+  for (let g = 0; g < nReg; g += 1) {
+    if (g % 2 === 1) {
+      ctx.fillStyle =
+        theme === "light"
+          ? "rgba(15, 23, 42, 0.025)"
+          : "rgba(255, 255, 255, 0.024)";
+      ctx.fillRect(pad.left + g * groupW, pad.top, groupW, plotH);
+    }
+    if (g > 0) {
+      ctx.strokeStyle = borderSubtle;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left + g * groupW + 0.5, pad.top);
+      ctx.lineTo(pad.left + g * groupW + 0.5, pad.top + plotH);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  // Horizontal gridlines & y-axis labels
+  ctx.save();
+  ctx.font = `10px ${fontMono}`;
+  ctx.textBaseline = "middle";
+  ticks.forEach((tv) => {
+    const py = yOf(tv);
+    const isZero = Math.abs(tv) < 1e-6;
+    ctx.strokeStyle = isZero ? zeroColor : gridColor;
+    ctx.lineWidth = isZero ? 1.3 : 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, py);
+    ctx.lineTo(pad.left + plotW, py);
+    ctx.stroke();
+
+    ctx.fillStyle = axisText;
+    ctx.textAlign = "right";
+    ctx.fillText(fmtTick(tv), pad.left - 8, py);
+  });
+  ctx.restore();
+
+  // Grouped bars
+  const hitBars = [];
+  const innerPad = Math.max(10, Math.min(22, groupW * 0.1));
+  const usableW = Math.max(24, groupW - innerPad * 2);
+  const barGap = Math.max(2, Math.min(5, usableW * 0.03));
+  const barW = Math.max(6, (usableW - barGap * (nStrat - 1)) / nStrat);
+
+  for (let g = 0; g < nReg; g += 1) {
+    const rObj = regimes[g];
+    const gLeft = pad.left + g * groupW + innerPad;
+
+    for (let s = 0; s < nStrat; s += 1) {
+      const entry = rObj.entries[s];
+      const val = valueOf(entry);
+      const bx = gLeft + s * (barW + barGap);
+      const vy = yOf(val);
+      const by = Math.min(zeroY, vy);
+      const bh = Math.max(1.5, Math.abs(vy - zeroY));
+      const isHov =
+        hoverShockBar !== null &&
+        hoverShockBar.regIdx === g &&
+        hoverShockBar.stratIdx === s;
+      const isDim =
+        hoverShockBar !== null && hoverShockBar.stratIdx !== s;
+
+      hitBars.push({
+        regIdx: g,
+        stratIdx: s,
+        x: bx - 1,
+        y: pad.top,
+        w: barW + 2,
+        h: plotH,
+        barTop: by,
+        barBottom: by + bh,
+        regime: rObj.regime,
+        entry,
+        ewEntry: rObj.ewEntry,
+      });
+
+      ctx.save();
+      ctx.fillStyle = colorOf(entry.id);
+      ctx.globalAlpha = isHov ? 1.0 : isDim ? 0.34 : 0.9;
+      const radii = val >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3];
+      ctx.beginPath();
+      ctx.roundRect(bx, by, barW, bh, radii);
+      ctx.fill();
+
+      if (entry.id === "equal_weight") {
+        ctx.strokeStyle = theme === "light" ? "#0f172a" : "#f8fafc";
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([3, 2]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (isHov) {
+        ctx.strokeStyle = textPrimary;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+
+      if (isHov) {
+        ctx.globalAlpha = 1.0;
+        ctx.font = `600 9.5px ${fontMono}`;
+        ctx.fillStyle = textPrimary;
+        ctx.textAlign = "center";
+        const valText =
+          metric === "sharpe"
+            ? val.toFixed(2)
+            : `${val > 0 && metric === "ret" ? "+" : ""}${val.toFixed(1)}%`;
+        const lblY =
+          val >= 0
+            ? Math.max(pad.top + 10, by - 5)
+            : Math.min(pad.top + plotH - 6, by + bh + 10);
+        ctx.textBaseline = val >= 0 ? "bottom" : "top";
+        ctx.fillText(valText, bx + barW * 0.5, lblY);
+      }
+      ctx.restore();
+    }
+
+    // Regime group X-axis label & compact date window
+    const cx = pad.left + (g + 0.5) * groupW;
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.font = `600 10.5px ${fontSans}`;
+    ctx.fillStyle = textPrimary;
+    ctx.fillText(rObj.regime.label, cx, pad.top + plotH + 8);
+    ctx.font = `400 9px ${fontMono}`;
+    ctx.fillStyle = textMuted;
+    ctx.fillText(
+      `${rObj.regime.startDate.slice(0, 7)} → ${rObj.regime.endDate.slice(0, 7)} (${rObj.regime.nDays}d)`,
+      cx,
+      pad.top + plotH + 23,
+    );
+    ctx.restore();
+  }
+
+  return hitBars;
+}

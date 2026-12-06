@@ -43,7 +43,7 @@ const DEFAULT_BLEND_PRESETS = {
 
 export function createQuantLabState() {
   return {
-    subMode: "blend", // "blend" | "stress" | "corr_pbo"
+    subMode: "blend", // "blend" | "stress" | "corr_pbo" | "shocks"
     rebalMode: "daily_rebal", // "daily_rebal" | "buy_and_hold"
     slots: DEFAULT_BLEND_PRESETS.v4_triad.map((s) => ({ ...s })),
     stressTarget: "__blend__",
@@ -52,12 +52,16 @@ export function createQuantLabState() {
     seed: 20260401,
     matrixMode: "preset", // "preset" | "all"
     pboScope: "all_non_bench", // "all_non_bench" | "active_preset" | "fully_invested"
+    shockMetric: "ret", // "ret" | "dd" | "sharpe"
+    shockScope: "regime", // "regime" | "preset"
     lastBlend: null,
     lastBoot: null,
     lastCorr: null,
     lastPbo: null,
+    lastShocks: null,
     bootCacheKey: null,
     corrPboCacheKey: null,
+    shocksCacheKey: null,
   };
 }
 
@@ -113,11 +117,194 @@ function selectPboStrategyIds(pboScope, manifest, visible) {
     .map((s) => s.id);
 }
 
+const DEFAULT_SHOCK_REGIME_COHORT = [
+  "tsmom_vol_scaled",
+  "bocpd_schur",
+  "contextual_meta",
+  "online_schur",
+  "aci_cvar_eg",
+];
+
+function computeDailyWindowMetrics(daily, rfSlice = null, tradingDays = 252) {
+  const n = daily.length;
+  if (n < 2) {
+    return { netReturn: 0, maxDrawdown: 0, sharpe: 0 };
+  }
+  let wealth = 1.0;
+  let peak = 1.0;
+  let maxDd = 0.0;
+  let sumEx = 0.0;
+  const exVals = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const r = daily[i];
+    const rf = rfSlice && i < rfSlice.length ? rfSlice[i] : 0.0;
+    wealth = Math.max(1e-12, wealth * (1.0 + r));
+    if (wealth > peak) peak = wealth;
+    const dd = 1.0 - wealth / peak;
+    if (dd > maxDd) maxDd = dd;
+    const ex = r - rf;
+    exVals[i] = ex;
+    sumEx += ex;
+  }
+  const meanEx = sumEx / n;
+  let varSum = 0.0;
+  for (let i = 0; i < n; i += 1) {
+    const d = exVals[i] - meanEx;
+    varSum += d * d;
+  }
+  const varEx = varSum / Math.max(1, n - 1);
+  const sharpe =
+    varEx > 1e-24 ? (meanEx / Math.sqrt(varEx)) * Math.sqrt(tradingDays) : 0.0;
+  return {
+    netReturn: wealth - 1.0,
+    maxDrawdown: maxDd,
+    sharpe,
+  };
+}
+
+function selectShockCohortIds(shockScope, manifest, visible) {
+  const validIds = new Set(manifest.strategies.map((s) => s.id));
+  const picked = ["__blend__"];
+  if (validIds.has("equal_weight")) picked.push("equal_weight");
+
+  const extras = [];
+  if (shockScope === "preset") {
+    const vis = manifest.strategies
+      .filter((s) => visible && visible.has(s.id) && s.id !== "equal_weight")
+      .map((s) => s.id);
+    const source = vis.length >= 2 ? vis : manifest.presets.featured || [];
+    source.forEach((id) => {
+      if (id !== "equal_weight" && validIds.has(id) && !extras.includes(id)) {
+        extras.push(id);
+      }
+    });
+  } else {
+    DEFAULT_SHOCK_REGIME_COHORT.forEach((id) => {
+      if (validIds.has(id) && !extras.includes(id)) extras.push(id);
+    });
+    const fallback = manifest.presets.regime || manifest.presets.featured || [];
+    fallback.forEach((id) => {
+      if (id !== "equal_weight" && validIds.has(id) && !extras.includes(id)) {
+        extras.push(id);
+      }
+    });
+  }
+  return [...picked, ...extras.slice(0, 5)];
+}
+
+function computeShockScorecard(ql, { ds, bps, manifest, visible, getTrace, rfDaily }) {
+  const dates = ds.dates || [];
+  const rawPresets = Array.isArray(ds.regime_presets) ? ds.regime_presets : [];
+  const regimes = [];
+  rawPresets.forEach((preset) => {
+    if (!preset || preset.id === "full") return;
+    let sIdx = 0;
+    let eIdx = dates.length - 1;
+    if (preset.start) {
+      const f = dates.findIndex((d) => d >= preset.start);
+      if (f < 0) return;
+      sIdx = f;
+    }
+    if (preset.end) {
+      let foundEnd = -1;
+      for (let i = dates.length - 1; i >= 0; i -= 1) {
+        if (dates[i] <= preset.end) {
+          foundEnd = i;
+          break;
+        }
+      }
+      if (foundEnd < 0) return;
+      eIdx = foundEnd;
+    }
+    if (eIdx - sIdx >= 10) {
+      regimes.push({
+        id: preset.id,
+        label: preset.label,
+        startIdx: sIdx,
+        endIdx: eIdx,
+        startDate: dates[sIdx],
+        endDate: dates[eIdx],
+        nDays: eIdx - sIdx + 1,
+      });
+    }
+  });
+
+  if (regimes.length === 0) {
+    return { valid: false, reason: "No shock regime presets available for this dataset." };
+  }
+
+  const metaMap = new Map(manifest.strategies.map((s) => [s.id, s]));
+  const cohortIds = selectShockCohortIds(ql.shockScope, manifest, visible);
+  const strategies = cohortIds.map((id) => {
+    if (id === "__blend__") {
+      return { id, shortLabel: "★ Blend", label: "Active Custom Blend", family: "Quant Lab" };
+    }
+    const meta = metaMap.get(id);
+    return {
+      id,
+      shortLabel: meta ? meta.short_label : id,
+      label: meta ? meta.label : id,
+      family: meta ? meta.family : "",
+    };
+  });
+
+  const fullDailyCache = new Map();
+  const getFullDaily = (sid) => {
+    if (fullDailyCache.has(sid)) return fullDailyCache.get(sid);
+    const arr = computeDailyReturns(getTrace(ds.id, bps, sid));
+    fullDailyCache.set(sid, arr);
+    return arr;
+  };
+
+  const regimeResults = regimes.map((reg) => {
+    const rfSlice =
+      rfDaily && rfDaily.length >= reg.endIdx + 1
+        ? rfDaily.subarray(reg.startIdx, reg.endIdx + 1)
+        : null;
+    const entries = strategies.map((st) => {
+      if (st.id === "__blend__") {
+        const b = synthesizeCustomBlend(
+          (sid) => getTrace(ds.id, bps, sid),
+          ql.slots,
+          ql.rebalMode,
+          reg.startIdx,
+          reg.endIdx,
+          rfDaily,
+        );
+        const bm = b ? b.metrics : { netReturn: 0, maxDrawdown: 0, sharpe: 0 };
+        return {
+          ...st,
+          netReturn: bm.netReturn,
+          maxDrawdown: bm.maxDrawdown,
+          sharpe: bm.sharpe,
+        };
+      }
+      const sub = getFullDaily(st.id).subarray(reg.startIdx, reg.endIdx + 1);
+      const wm = computeDailyWindowMetrics(sub, rfSlice, 252);
+      return { ...st, ...wm };
+    });
+
+    const ewEntry = entries.find((e) => e.id === "equal_weight") || entries[0];
+    entries.forEach((e) => {
+      e.alphaVsEw = e.netReturn - ewEntry.netReturn;
+    });
+    return { regime: reg, entries, ewEntry };
+  });
+
+  return {
+    valid: true,
+    strategies,
+    regimes: regimeResults,
+  };
+}
+
 export function computeQuantLabData(
   ql,
   { ds, bps, zoomRange, manifest, visible = null, getTrace, rfDaily = null },
 ) {
-  if (!ds || !manifest) return { blend: null, boot: null, corr: null, pbo: null };
+  if (!ds || !manifest) {
+    return { blend: null, boot: null, corr: null, pbo: null, shocks: null };
+  }
   const n = ds.dates.length;
   const [startIdx, endIdx] = zoomRange
     ? [Math.max(0, zoomRange[0]), Math.min(n - 1, zoomRange[1])]
@@ -234,6 +421,21 @@ export function computeQuantLabData(
       });
       ql.corrPboCacheKey = cacheKey;
     }
+  } else if (ql.subMode === "shocks") {
+    const slotSig = ql.slots.map((s) => `${s.id}:${s.rawWeight}`).join(",");
+    const visSig = visible ? Array.from(visible).sort().join(",") : "";
+    const cacheKey = `${ds.id}:${bps}:${ql.shockScope}:${ql.rebalMode}:${slotSig}:${ql.shockScope === "preset" ? visSig : ""}`;
+    if (ql.shocksCacheKey !== cacheKey || !ql.lastShocks) {
+      ql.lastShocks = computeShockScorecard(ql, {
+        ds,
+        bps,
+        manifest,
+        visible,
+        getTrace,
+        rfDaily,
+      });
+      ql.shocksCacheKey = cacheKey;
+    }
   }
 
   return {
@@ -241,6 +443,7 @@ export function computeQuantLabData(
     boot: ql.lastBoot,
     corr: ql.lastCorr,
     pbo: ql.lastPbo,
+    shocks: ql.lastShocks,
     startIdx,
     endIdx,
   };
@@ -259,6 +462,7 @@ export function renderQuantLabControls(
   const isBlend = ql.subMode === "blend";
   const isStress = ql.subMode === "stress";
   const isCorr = ql.subMode === "corr_pbo";
+  const isShocks = ql.subMode === "shocks";
 
   dom.quantLabControls.querySelectorAll("[data-ql-mode]").forEach((btn) => {
     btn.setAttribute(
@@ -272,6 +476,9 @@ export function renderQuantLabControls(
   dom.qlStressActions.classList.toggle("hidden", !isStress);
   if (dom.qlCorrActions) {
     dom.qlCorrActions.classList.toggle("hidden", !isCorr);
+  }
+  if (dom.qlShocksActions) {
+    dom.qlShocksActions.classList.toggle("hidden", !isShocks);
   }
 
   dom.qlBlendActions.querySelectorAll("[data-rebal]").forEach((btn) => {
@@ -309,6 +516,7 @@ export function renderQuantLabControls(
       sel.addEventListener("change", () => {
         ql.slots[idx].id = sel.value;
         ql.bootCacheKey = null;
+        ql.shocksCacheKey = null;
         onUpdate(true);
       });
 
@@ -328,6 +536,7 @@ export function renderQuantLabControls(
       slider.addEventListener("input", () => {
         ql.slots[idx].rawWeight = Number(slider.value);
         ql.bootCacheKey = null;
+        ql.shocksCacheKey = null;
         // Update all percentage readouts in-place for smooth 60fps dragging
         const freshNorm = normalizeAllocations(ql.slots);
         dom.qlBlendSlots.querySelectorAll(".ql-pct").forEach((el, j) => {
@@ -351,6 +560,7 @@ export function renderQuantLabControls(
         rmBtn.addEventListener("click", () => {
           ql.slots.splice(idx, 1);
           ql.bootCacheKey = null;
+          ql.shocksCacheKey = null;
           onUpdate(true);
         });
         row.appendChild(rmBtn);
@@ -384,6 +594,16 @@ export function renderQuantLabControls(
     });
     if (dom.qlPboScope) {
       dom.qlPboScope.value = ql.pboScope;
+    }
+  } else if (isShocks && dom.qlShocksActions) {
+    dom.qlShocksActions.querySelectorAll("[data-shock-metric]").forEach((btn) => {
+      btn.setAttribute(
+        "aria-checked",
+        String(btn.getAttribute("data-shock-metric") === ql.shockMetric),
+      );
+    });
+    if (dom.qlShockScope) {
+      dom.qlShockScope.value = ql.shockScope;
     }
   }
 }
@@ -633,6 +853,96 @@ export function renderQuantLabReadout(ql, dom, strategyMetaById = null) {
       `,
       )
       .join("");
+  } else if (ql.subMode === "shocks") {
+    const shocks = ql.lastShocks;
+    if (!shocks || !shocks.valid || !shocks.regimes.length) {
+      dom.qlReadout.innerHTML = `
+        <div class="ql-stat ql-stat-wide">
+          <span class="ql-stat-label">Shock Scorecard</span>
+          <span class="ql-stat-val">${shocks?.reason || "No shock presets available"}</span>
+        </div>
+      `;
+      return;
+    }
+
+    let worstDd = { dd: -1, ewDd: 0, label: "" };
+    let bestAlpha = { alpha: -Infinity, strat: "", label: "" };
+    shocks.regimes.forEach((rObj) => {
+      const blendE = rObj.entries[0];
+      const ewE = rObj.ewEntry;
+      if (blendE.maxDrawdown > worstDd.dd) {
+        worstDd = {
+          dd: blendE.maxDrawdown,
+          ewDd: ewE.maxDrawdown,
+          label: rObj.regime.label,
+        };
+      }
+      rObj.entries.forEach((e) => {
+        if (e.id !== "equal_weight" && e.alphaVsEw > bestAlpha.alpha) {
+          bestAlpha = {
+            alpha: e.alphaVsEw,
+            strat: e.shortLabel,
+            label: rObj.regime.label,
+          };
+        }
+      });
+    });
+
+    const items = [
+      {
+        label: "Blend Worst DD",
+        val: `-${(worstDd.dd * 100).toFixed(1)}%`,
+        cls: worstDd.dd <= worstDd.ewDd ? "is-positive" : "is-negative",
+        sub: `${worstDd.label} (EW -${(worstDd.ewDd * 100).toFixed(1)}%)`,
+      },
+      {
+        label: "Best Crisis Alpha",
+        val: fmtPct(bestAlpha.alpha, 1, true),
+        cls: bestAlpha.alpha >= 0 ? "is-positive" : "is-negative",
+        sub: `${bestAlpha.strat} · ${bestAlpha.label}`,
+      },
+    ];
+
+    shocks.regimes.slice(0, 3).forEach((rObj) => {
+      const b = rObj.entries[0];
+      const ew = rObj.ewEntry;
+      const metricVal =
+        ql.shockMetric === "dd"
+          ? `-${(b.maxDrawdown * 100).toFixed(1)}%`
+          : ql.shockMetric === "sharpe"
+            ? fmtNum(b.sharpe, 2)
+            : fmtPct(b.netReturn, 1, true);
+      const ewSub =
+        ql.shockMetric === "dd"
+          ? `EW -${(ew.maxDrawdown * 100).toFixed(1)}%`
+          : ql.shockMetric === "sharpe"
+            ? `EW ${fmtNum(ew.sharpe, 2)}`
+            : `EW ${fmtPct(ew.netReturn, 1, true)}`;
+      const isBetter =
+        ql.shockMetric === "dd"
+          ? b.maxDrawdown <= ew.maxDrawdown
+          : ql.shockMetric === "sharpe"
+            ? b.sharpe >= ew.sharpe
+            : b.netReturn >= ew.netReturn;
+      items.push({
+        label: rObj.regime.label,
+        val: metricVal,
+        cls: isBetter ? "is-positive" : "is-negative",
+        sub: `Blend vs ${ewSub}`,
+      });
+    });
+
+    dom.qlReadout.innerHTML = items
+      .map(
+        (it) => `
+        <div class="ql-stat">
+          <span class="ql-stat-label">${it.label}</span>
+          <span class="ql-stat-val ${it.cls}">${it.val}</span>
+          <span class="ql-stat-sub">${it.sub}</span>
+        </div>
+      `,
+      )
+      .join("");
   }
 }
 
@@ -653,6 +963,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
       if (next && next !== ql.rebalMode) {
         ql.rebalMode = next;
         ql.bootCacheKey = null;
+        ql.shocksCacheKey = null;
         onUpdate(true);
       }
     });
@@ -664,6 +975,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
       if (key && DEFAULT_BLEND_PRESETS[key]) {
         ql.slots = DEFAULT_BLEND_PRESETS[key].map((s) => ({ ...s }));
         ql.bootCacheKey = null;
+        ql.shocksCacheKey = null;
         onUpdate(true);
       }
     });
@@ -677,6 +989,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
       manifest.strategies[0];
     ql.slots.push({ id: candidate.id, rawWeight: 20 });
     ql.bootCacheKey = null;
+    ql.shocksCacheKey = null;
     onUpdate(true);
   });
 
@@ -715,6 +1028,26 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
     dom.qlPboScope.addEventListener("change", () => {
       ql.pboScope = dom.qlPboScope.value;
       ql.corrPboCacheKey = null;
+      onUpdate(true);
+    });
+  }
+
+  if (dom.qlShocksActions) {
+    dom.qlShocksActions.querySelectorAll("[data-shock-metric]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-shock-metric");
+        if (next && next !== ql.shockMetric) {
+          ql.shockMetric = next;
+          onUpdate(true);
+        }
+      });
+    });
+  }
+
+  if (dom.qlShockScope) {
+    dom.qlShockScope.addEventListener("change", () => {
+      ql.shockScope = dom.qlShockScope.value;
+      ql.shocksCacheKey = null;
       onUpdate(true);
     });
   }
@@ -872,4 +1205,32 @@ export function buildCorrPboTooltipHtml(
   }
 
   return null;
+}
+
+export function buildShockTooltipHtml({ hoverShockBar, theme }) {
+  if (!hoverShockBar) return null;
+  const { regime, entry, ewEntry } = hoverShockBar;
+  const swatchColor =
+    entry.id === "__blend__" ? "var(--accent)" : getStrategyColor(entry.id, theme);
+  const alphaCls = entry.alphaVsEw >= 0 ? " val-pos" : " val-neg";
+  const retCls = entry.netReturn >= 0 ? " val-pos" : " val-neg";
+  return `
+    <div class="tooltip-header">
+      <span>${regime.label}</span>
+      <span class="tooltip-sub">${regime.startDate} → ${regime.endDate} (${regime.nDays}d)</span>
+    </div>
+    <div class="tooltip-list">
+      <div class="tooltip-row">
+        <span class="tooltip-name">
+          <span class="chip-swatch${entry.id === "equal_weight" ? " is-dashed" : ""}" style="background:${swatchColor}"></span>
+          <span>${entry.label}</span>
+        </span>
+        <span class="tooltip-val">${entry.family}</span>
+      </div>
+      <div class="tooltip-row"><span class="tooltip-name">Net Return</span><span class="tooltip-val${retCls}">${fmtPct(entry.netReturn, 2, true)}</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Alpha vs EW</span><span class="tooltip-val${alphaCls}">${entry.id === "equal_weight" ? "0.00%" : fmtPct(entry.alphaVsEw, 2, true)}</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Max Drawdown</span><span class="tooltip-val">-${(entry.maxDrawdown * 100).toFixed(2)}% (EW -${(ewEntry.maxDrawdown * 100).toFixed(1)}%)</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Excess Sharpe</span><span class="tooltip-val">${fmtNum(entry.sharpe, 2)} (EW ${fmtNum(ewEntry.sharpe, 2)})</span></div>
+    </div>
+  `;
 }
