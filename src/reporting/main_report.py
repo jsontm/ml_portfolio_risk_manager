@@ -60,6 +60,12 @@ from src.reporting.report_helpers import (
     write_epsilon_sweep_csv,
     write_summary_json,
 )
+from src.reporting.walk_forward import (
+    SelectionMetric,
+    WindowMode,
+    resolve_default_walk_forward_schedule,
+    run_embargoed_walk_forward,
+)
 
 DEFAULT_OUTPUT_DIR: Path = REPO_ROOT / "src" / "data" / "output"
 DEFAULT_MODERN_ETFS_CSV: Path = REPO_ROOT / "src" / "data" / "CSV" / "modern_regimes_etfs.csv"
@@ -168,6 +174,7 @@ class DatasetBenchmarkReport:
     include_cash_asset: bool = False
     cost_model: CostModel | None = None
     pbo_report: dict[str, Any] | None = None
+    walk_forward_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -191,6 +198,8 @@ class DatasetBenchmarkReport:
             payload["cost_model"] = self.cost_model.to_dict()
         if self.pbo_report is not None:
             payload["pbo_report"] = self.pbo_report
+        if self.walk_forward_report is not None:
+            payload["walk_forward_report"] = self.walk_forward_report
         return payload
 
 
@@ -658,6 +667,13 @@ def run_dataset_benchmark(
     max_entries: int | None = None,
     write_outputs: bool = True,
     include_pbo: bool = False,
+    include_walk_forward: bool = False,
+    wf_train_days: int | None = None,
+    wf_test_days: int | None = None,
+    wf_embargo_days: int = 21,
+    wf_metric: SelectionMetric = "sharpe",
+    wf_window_mode: WindowMode = "expanding",
+    wf_top_m: int = 1,
 ) -> DatasetBenchmarkReport:
     """Run all canonical strategies and baselines on a calendar-aligned dataset."""
     dataset = load_named_dataset(
@@ -772,6 +788,36 @@ def run_dataset_benchmark(
                 ),
             }
 
+    wf_payload: dict[str, Any] | None = None
+    if include_walk_forward:
+        non_ew_map = {
+            r.strategy_name: r for r in ordered_results if r.strategy_name != "equal_weight"
+        }
+        def_train, def_test, _ = resolve_default_walk_forward_schedule(dataset.n_periods)
+        eff_train = wf_train_days if wf_train_days is not None else def_train
+        eff_test = wf_test_days if wf_test_days is not None else def_test
+        try:
+            wf_res = run_embargoed_walk_forward(
+                dataset,
+                non_ew_map,
+                dataset_name=dataset_name,
+                equal_weight_result=ew_result,
+                min_train_days=eff_train,
+                test_days=eff_test,
+                embargo_days=wf_embargo_days,
+                selection_metric=wf_metric,
+                window_mode=wf_window_mode,
+                top_m=wf_top_m,
+                cost_bps=effective_linear_bps,
+                cost_model=cost_model,
+            )
+            wf_payload = wf_res.to_dict()
+        except ValueError as exc:
+            wf_payload = {
+                "dataset": dataset_name,
+                "skipped_reason": str(exc),
+            }
+
     # Epsilon-greedy multi-epsilon sweep CSV
     sweep_results: list[tuple[float, BacktestResult]] = []
     for offset, eps in enumerate(EPSILON_SWEEP_VALUES):
@@ -815,6 +861,7 @@ def run_dataset_benchmark(
         include_cash_asset=include_cash_asset,
         cost_model=cost_model,
         pbo_report=pbo_payload,
+        walk_forward_report=wf_payload,
     )
 
 
@@ -834,6 +881,13 @@ def run_benchmark_suite(
     max_entries: int | None = None,
     write_outputs: bool = True,
     include_pbo: bool = False,
+    include_walk_forward: bool = False,
+    wf_train_days: int | None = None,
+    wf_test_days: int | None = None,
+    wf_embargo_days: int = 21,
+    wf_metric: SelectionMetric = "sharpe",
+    wf_window_mode: WindowMode = "expanding",
+    wf_top_m: int = 1,
 ) -> dict[str, Any]:
     """Run benchmarks over selected datasets and optionally persist ``summary_report.json``."""
     names = (
@@ -857,6 +911,13 @@ def run_benchmark_suite(
             max_entries=max_entries,
             write_outputs=write_outputs,
             include_pbo=include_pbo,
+            include_walk_forward=include_walk_forward,
+            wf_train_days=wf_train_days,
+            wf_test_days=wf_test_days,
+            wf_embargo_days=wf_embargo_days,
+            wf_metric=wf_metric,
+            wf_window_mode=wf_window_mode,
+            wf_top_m=wf_top_m,
         )
         for name in names
     ]
