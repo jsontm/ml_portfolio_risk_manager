@@ -109,7 +109,7 @@ def test_cli_json_mode_and_summary_output(
         "turnover_reg_ftrl_opg",
         "aci_risk_eg",
         "tsallis_inf_bandit",
-        "adahedge_meta",
+        "block_ram",
     }.issubset(strategy_names)
     for strat in inc["strategies"]:
         assert strat["deflated_sharpe_ratio"] is not None

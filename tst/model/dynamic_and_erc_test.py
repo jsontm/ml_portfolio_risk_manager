@@ -265,7 +265,7 @@ def test_online_erc_positive_orthant_shock_safety_causality_and_zero_off_cadence
 
 
 def test_default_strategy_suite_hard_capped_at_31() -> None:
-    """build_default_strategies(suite='all') must be hard-capped at 31 strategies in v6."""
+    """build_default_strategies(suite='all') must remain hard-capped at 31 strategies in v7."""
     strats = build_default_strategies(seed=42, cost_bps=10.0, suite="all")
     keys = [k for k, _ in strats]
     assert len(keys) == 31
@@ -275,6 +275,8 @@ def test_default_strategy_suite_hard_capped_at_31() -> None:
     assert "tsmom_vol_scaled" in keys
     assert "bocpd_schur" in keys
     assert "contextual_meta" in keys
+    assert "block_ram" in keys
+    assert "adahedge_meta" not in keys  # Retired to library-only ablation in v7 PR 1
     assert "inv_vol" not in keys  # Kept strictly as library/ablation class
     assert "online_hrp" not in keys  # Kept strictly as library/ablation class
     assert "online_mdp" not in keys  # Kept strictly as library/ablation class

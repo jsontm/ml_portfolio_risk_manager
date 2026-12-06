@@ -133,6 +133,8 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert "bocpd_schur" in manifest["presets"]["regime"]
     assert "contextual_meta" in manifest["presets"]["featured"]
     assert "contextual_meta" in manifest["presets"]["regime"]
+    assert "block_ram" in manifest["presets"]["featured"]
+    assert "block_ram" in manifest["presets"]["modern_ops"]
     assert len(manifest["presets"]["featured"]) == 10
     assert manifest["datasets"]["big"]["meta_file"] == "ds_big_meta.json"
     assert manifest["datasets"]["big"]["bps_files"]["10"] == "ds_big_bps10.json"
