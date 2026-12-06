@@ -539,6 +539,7 @@ function formatWeightCadence(sampleStep) {
   if (step <= 1) return "Daily";
   if (step <= 6) return "Weekly";
   if (step <= 12) return "Bi-Weekly";
+  if (step <= 16) return "Tri-Weekly";
   return "Monthly";
 }
 
@@ -567,6 +568,13 @@ function renderAllocationLegend() {
       } else if (rb.act <= 0) {
         dom.allocationMeta.textContent =
           "Causal 63d-EWMA · 100% Cash (Zero Active Risk)";
+      } else if (rb.signed) {
+        const netSign = rb.net >= 0 ? "+" : "";
+        dom.allocationMeta.textContent = `Causal 63d-EWMA · DR ${rb.dr.toFixed(
+          2,
+        )}× · Gross ${rb.gross.toFixed(0)}% · Net ${netSign}${rb.net.toFixed(
+          0,
+        )}% · Free Cash ${rb.cash.toFixed(0)}%`;
       } else {
         dom.allocationMeta.textContent = `Causal 63d-EWMA · DR ${rb.dr.toFixed(
           2,
@@ -576,7 +584,10 @@ function renderAllocationLegend() {
 
     const colors = getEulerColors(state.theme);
     [
-      { label: "Capital Weight %", color: colors.weight },
+      {
+        label: rb && rb.signed ? "Signed Capital Share %" : "Capital Weight %",
+        color: colors.weight,
+      },
       { label: "Euler Risk Contrib % (+)", color: colors.riskPos },
       { label: "Hedging Risk % (−)", color: colors.riskNeg },
     ].forEach(({ label, color }) => {
@@ -593,17 +604,25 @@ function renderAllocationLegend() {
     });
     const note = document.createElement("span");
     note.className = "alloc-legend-note";
-    note.textContent = "Σ Weight = 100% · Σ Euler RC = 100%";
+    note.textContent =
+      rb && rb.signed
+        ? "Signed Capital / Gross · Σ Euler RC = 100%"
+        : "Σ Weight = 100% · Σ Euler RC = 100%";
     dom.allocationLegend.appendChild(note);
     return;
   }
 
   if (dom.allocationMeta) {
-    dom.allocationMeta.textContent = `${formatWeightCadence(
-      wData.sample_step,
-    )} Top-6 + Other + Cash (${wData.cost_bps} bps)`;
+    dom.allocationMeta.textContent = obj.signed
+      ? `${formatWeightCadence(
+          wData.sample_step,
+        )} Long (+)/Short (−) Sleeves · Dashed = Net Exposure (${wData.cost_bps} bps)`
+      : `${formatWeightCadence(
+          wData.sample_step,
+        )} Top-6 + Other + Cash (${wData.cost_bps} bps)`;
   }
   obj.labels.forEach((lbl, idx) => {
+    if (obj.signed && lbl === "Cash") return;
     const item = document.createElement("span");
     item.className = "alloc-legend-item";
     const sw = document.createElement("span");
@@ -615,6 +634,12 @@ function renderAllocationLegend() {
     item.appendChild(txt);
     dom.allocationLegend.appendChild(item);
   });
+  if (obj.signed) {
+    const note = document.createElement("span");
+    note.className = "alloc-legend-note";
+    note.textContent = "Long > 0% · Short < 0% · Cash-Collateralized (≤1× Gross)";
+    dom.allocationLegend.appendChild(note);
+  }
 }
 
 function renderTable() {
@@ -958,6 +983,68 @@ function updateAllocationTooltip(clientX, clientY) {
   }
   const obj = wData.strategies[state.allocStrategy];
   const date = wData.dates[state.hoverIndex];
+  const isSigned = Boolean(obj.signed);
+
+  if (isSigned) {
+    const riskyRows = obj.labels
+      .map((lbl, b) => ({ lbl, b, permille: obj.series[b][state.hoverIndex] }))
+      .filter((r) => r.lbl !== "Cash" && Math.abs(r.permille) > 0)
+      .sort((a, b) => Math.abs(b.permille) - Math.abs(a.permille));
+
+    let longPm = 0;
+    let shortPm = 0;
+    riskyRows.forEach((r) => {
+      if (r.permille > 0) longPm += r.permille;
+      else shortPm += -r.permille;
+    });
+    const grossPm = longPm + shortPm;
+    const netPm = longPm - shortPm;
+    const freeCashPm = Math.max(0, 1000 - grossPm);
+
+    const htmlRows = riskyRows
+      .map(({ lbl, b, permille }) => {
+        const sign = permille > 0 ? "+" : "";
+        const valCls = permille < 0 ? " val-neg" : "";
+        return `
+      <div class="tooltip-row">
+        <span class="tooltip-name">
+          <span class="chip-swatch" style="background:${getAllocBandColor(
+            b,
+            lbl,
+            state.theme,
+          )}"></span>
+          <span>${lbl}</span>
+        </span>
+        <span class="tooltip-val${valCls}">${sign}${(permille / 10).toFixed(1)}%</span>
+      </div>
+    `;
+      })
+      .join("");
+
+    const netSign = netPm > 0 ? "+" : "";
+    const summaryHtml = `
+      <div class="tooltip-row" style="border-top:1px solid var(--border);margin-top:4px;padding-top:4px">
+        <span class="tooltip-name">Gross / Net</span>
+        <span class="tooltip-val">${(grossPm / 10).toFixed(1)}% / ${netSign}${(netPm / 10).toFixed(1)}%</span>
+      </div>
+      <div class="tooltip-row">
+        <span class="tooltip-name">Short / Free Cash</span>
+        <span class="tooltip-val">-${(shortPm / 10).toFixed(1)}% / ${(freeCashPm / 10).toFixed(1)}%</span>
+      </div>
+    `;
+
+    dom.tooltip.innerHTML = `
+      <div class="tooltip-header">
+        <span>${date}</span>
+        <span class="tooltip-sub">Long/Short Weights</span>
+      </div>
+      <div class="tooltip-list">${htmlRows || '<div class="tooltip-row"><span class="tooltip-name">100% Cash</span><span class="tooltip-val">0.0%</span></div>'}${summaryHtml}</div>
+    `;
+    dom.tooltip.classList.remove("hidden");
+    positionTooltip(clientX, clientY);
+    return;
+  }
+
   const rows = obj.labels
     .map((lbl, b) => ({ lbl, b, permille: obj.series[b][state.hoverIndex] }))
     .filter((r) => r.permille > 0)
@@ -1005,12 +1092,17 @@ function updateEulerTooltip(row, clientX, clientY) {
       : null;
   const regLabel = regObj ? regObj.label : "Full";
   const sign = row.riskPct > 0 ? "+" : "";
+  const wSign = row.rb.signed && row.weightPct > 0 ? "+" : "";
   const ratioStr = row.isHedge
     ? "Hedge (−)"
     : row.ratio !== null
       ? `${row.ratio.toFixed(2)}×`
       : "n/a";
   const rcClass = row.isHedge ? " val-pos" : "";
+  const wLabel = row.rb.signed ? "Capital / Gross" : "Capital Weight";
+  const exposureRow = row.rb.signed
+    ? `<div class="tooltip-row"><span class="tooltip-name">Gross / Net / Free Cash</span><span class="tooltip-val">${row.rb.gross.toFixed(0)}% / ${row.rb.net >= 0 ? "+" : ""}${row.rb.net.toFixed(0)}% / ${row.rb.cash.toFixed(0)}%</span></div>`
+    : `<div class="tooltip-row"><span class="tooltip-name">Active / Cash</span><span class="tooltip-val">${row.rb.act.toFixed(0)}% / ${row.rb.cash.toFixed(1)}%</span></div>`;
 
   dom.tooltip.innerHTML = `
     <div class="tooltip-header">
@@ -1018,11 +1110,11 @@ function updateEulerTooltip(row, clientX, clientY) {
       <span class="tooltip-sub">Euler Risk (${regLabel})</span>
     </div>
     <div class="tooltip-list">
-      <div class="tooltip-row"><span class="tooltip-name">Capital Weight</span><span class="tooltip-val">${row.weightPct.toFixed(1)}%</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">${wLabel}</span><span class="tooltip-val">${wSign}${row.weightPct.toFixed(1)}%</span></div>
       <div class="tooltip-row"><span class="tooltip-name">Euler Risk Contrib</span><span class="tooltip-val${rcClass}">${sign}${row.riskPct.toFixed(1)}%</span></div>
-      <div class="tooltip-row"><span class="tooltip-name">Risk / Weight</span><span class="tooltip-val${rcClass}">${ratioStr}</span></div>
+      <div class="tooltip-row"><span class="tooltip-name">Risk / |Weight|</span><span class="tooltip-val${rcClass}">${ratioStr}</span></div>
       <div class="tooltip-row"><span class="tooltip-name">Diversification Ratio</span><span class="tooltip-val">${row.rb.dr.toFixed(2)}×</span></div>
-      <div class="tooltip-row"><span class="tooltip-name">Active / Cash</span><span class="tooltip-val">${row.rb.act.toFixed(0)}% / ${row.rb.cash.toFixed(1)}%</span></div>
+      ${exposureRow}
     </div>
   `;
   dom.tooltip.classList.remove("hidden");

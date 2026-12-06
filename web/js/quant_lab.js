@@ -107,7 +107,8 @@ function selectPboStrategyIds(pboScope, manifest, visible) {
           s.id !== "equal_weight" &&
           s.family !== "Risk-Managed" &&
           s.family !== "Conformal Risk" &&
-          s.family !== "Trend & Regime",
+          s.family !== "Trend & Regime" &&
+          s.family !== "Long-Short",
       )
       .map((s) => s.id);
   }

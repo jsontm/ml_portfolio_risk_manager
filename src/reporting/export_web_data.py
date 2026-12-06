@@ -397,14 +397,6 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": False,
         "dashed": False,
     },
-    "lb_ons": {
-        "label": "Log-Barrier ONS (LB-ONS)",
-        "short_label": "LB-ONS",
-        "family": "Modern OPS",
-        "csv_template": "lb_ons_{ds}_stocks.csv",
-        "featured": False,
-        "dashed": False,
-    },
     "vb_ftrl": {
         "label": "Volumetric-Barrier FTRL (2025)",
         "short_label": "VB-FTRL",
@@ -445,6 +437,14 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": True,
         "dashed": False,
     },
+    "ls_tsmom": {
+        "label": "Long-Short Multi-Horizon CTA (<=1x Gross)",
+        "short_label": "L/S TSMOM",
+        "family": "Long-Short",
+        "csv_template": "ls_tsmom_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
     "bocpd_schur": {
         "label": "BOCPD-Adaptive Schur (Directional)",
         "short_label": "BOCPD-Schur",
@@ -458,7 +458,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "FS-AdaHedge",
         "family": "Meta-Allocator",
         "csv_template": "fixed_share_adahedge_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "contextual_meta": {
@@ -567,8 +567,8 @@ WEB_PRESETS: dict[str, list[str]] = {
         "block_ram",
         "online_erc",
         "tsmom_vol_scaled",
+        "ls_tsmom",
         "bocpd_schur",
-        "fixed_share_adahedge",
         "contextual_meta",
         "aci_cvar_eg",
     ],
@@ -579,7 +579,6 @@ WEB_PRESETS: dict[str, list[str]] = {
         "dynamic_lb_ftrl",
         "soft_bayes",
         "damped_ons",
-        "lb_ons",
         "vb_ftrl",
         "block_ram",
         "fixed_share_adahedge",
@@ -590,6 +589,7 @@ WEB_PRESETS: dict[str, list[str]] = {
         "online_erc",
         "online_schur",
         "tsmom_vol_scaled",
+        "ls_tsmom",
         "bocpd_schur",
         "exponentiated_gradient",
         "risk_managed_eg",
@@ -601,6 +601,7 @@ WEB_PRESETS: dict[str, list[str]] = {
     "regime": [
         "equal_weight",
         "tsmom_vol_scaled",
+        "ls_tsmom",
         "bocpd_schur",
         "contextual_meta",
         "online_schur",
@@ -702,7 +703,15 @@ def _quantize_weekly_weights(
     sample_step: int = 5,
     top_k: int = 6,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Downsample weights weekly and quantize Top-K assets + Other + Cash to permille (0..1000)."""
+    """Downsample weights and quantize Top-K assets + Other + Cash to permille.
+
+    For long-only strategies, every column sums to exact ``1000`` permille with
+    nonnegative entries. For signed long-short strategies (``allow_short=True`` or any
+    negative weight), assets are ranked by ``mean(|w_a|)``, signed risky sleeves plus
+    self-financing cash ``c_t = 1 - sum_i w_{t,i}`` still satisfy exact ``sum == 1000``,
+    and ``"signed": True`` is emitted so the web renderer draws a diverging chart around
+    the ``0%`` baseline.
+    """
     n_periods = len(result.dates)
     indices = list(range(0, n_periods, sample_step))
     if indices[-1] != n_periods - 1:
@@ -710,10 +719,14 @@ def _quantize_weekly_weights(
 
     dates = [result.dates[i] for i in indices]
     n_assets = len(result.tickers)
+    is_signed = result.allow_short or any(
+        w < -1e-9 for row in result.weights_history for w in row
+    )
 
-    # Rank assets by average allocation weight across the full horizon.
+    # Rank assets by average absolute allocation weight across the full horizon.
     mean_weights = [
-        sum(row[a] for row in result.weights_history) / float(n_periods)
+        sum(abs(row[a]) if is_signed else row[a] for row in result.weights_history)
+        / float(n_periods)
         for a in range(n_assets)
     ]
     top_indices = sorted(range(n_assets), key=mean_weights.__getitem__, reverse=True)[:top_k]
@@ -735,31 +748,38 @@ def _quantize_weekly_weights(
             raw_vals.append(sum(w_row[a] for a in other_indices))
         raw_vals.append(result.cash_weights[idx])
 
-        # Largest-remainder permille quantization so every column sums to exactly 1000.
-        scaled = [max(0.0, v) * 1000.0 for v in raw_vals]
-        floors = [int(v) for v in scaled]
-        rem = 1000 - sum(floors)
-        if rem > 0:
-            order = sorted(
-                range(n_bands),
-                key=lambda b: scaled[b] - float(floors[b]),
-                reverse=True,
-            )
-            for b in order[:rem]:
-                floors[b] += 1
-        elif rem < 0:
-            order = sorted(range(n_bands), key=lambda b: floors[b], reverse=True)
-            for b in order[: (-rem)]:
-                if floors[b] > 0:
-                    floors[b] -= 1
+        if is_signed:
+            quantized = _quantize_signed_permille(raw_vals, target_sum=1000)
+        else:
+            # Largest-remainder permille quantization so every column sums to exactly 1000.
+            scaled = [max(0.0, v) * 1000.0 for v in raw_vals]
+            floors = [int(v) for v in scaled]
+            rem = 1000 - sum(floors)
+            if rem > 0:
+                order = sorted(
+                    range(n_bands),
+                    key=lambda b: scaled[b] - float(floors[b]),
+                    reverse=True,
+                )
+                for b in order[:rem]:
+                    floors[b] += 1
+            elif rem < 0:
+                order = sorted(range(n_bands), key=lambda b: floors[b], reverse=True)
+                for b in order[: (-rem)]:
+                    if floors[b] > 0:
+                        floors[b] -= 1
+            quantized = floors
 
         for b in range(n_bands):
-            series[b].append(floors[b])
+            series[b].append(quantized[b])
 
-    return dates, {
+    out: dict[str, Any] = {
         "labels": labels,
         "series_delta_permille": [encode_delta_permille(band) for band in series],
     }
+    if is_signed:
+        out["signed"] = True
+    return dates, out
 
 
 def _quantize_signed_permille(values: Sequence[float], *, target_sum: int = 1000) -> list[int]:
@@ -856,6 +876,9 @@ def compute_euler_risk_budget(
     n_periods = len(result.dates)
     d = len(result.tickers)
     dates = result.dates
+    is_signed = result.allow_short or any(
+        w < -1e-9 for row in result.weights_history for w in row
+    )
 
     presets_list = list(regime_presets) if regime_presets else [
         {"id": "full", "start": None, "end": None}
@@ -891,6 +914,8 @@ def compute_euler_risk_budget(
         eval_days = 0
         active_days = 0
         cash_sum = 0.0
+        gross_sum = 0.0
+        net_sum = 0.0
         inv_w_accum = [0.0] * d
         rc_accum = [0.0] * d
         dr_accum = 0.0
@@ -900,11 +925,17 @@ def compute_euler_risk_budget(
             if cov is None:
                 continue
             eval_days += 1
-            cash_sum += float(result.cash_weights[t])
-
             w = result.weights_history[t]
-            w_sum = sum(w)
-            if w_sum <= 1e-6:
+            gross_w = sum(abs(x) for x in w)
+            net_w = sum(w)
+            gross_sum += gross_w
+            net_sum += net_w
+            if is_signed:
+                cash_sum += max(0.0, 1.0 - gross_w)
+            else:
+                cash_sum += float(result.cash_weights[t])
+
+            if gross_w <= 1e-6:
                 continue
 
             sigma_w = [float(sum(map(operator.mul, cov[i], w))) for i in range(d)]
@@ -913,14 +944,14 @@ def compute_euler_risk_budget(
                 continue
 
             active_days += 1
-            inv_w_sum = 1.0 / w_sum
+            inv_gross = 1.0 / gross_w
             inv_port_var = 1.0 / port_var
             weighted_vol = 0.0
             for i in range(d):
                 wi = w[i]
-                inv_w_accum[i] += wi * inv_w_sum
+                inv_w_accum[i] += wi * inv_gross
                 rc_accum[i] += (wi * sigma_w[i]) * inv_port_var
-                weighted_vol += wi * math.sqrt(max(1e-15, cov[i][i]))
+                weighted_vol += abs(wi) * math.sqrt(max(1e-15, cov[i][i]))
             dr_accum += weighted_vol / math.sqrt(port_var)
 
         if eval_days == 0:
@@ -930,21 +961,35 @@ def compute_euler_risk_budget(
             inv_act = 1.0 / float(active_days)
             mean_w = [v * inv_act for v in inv_w_accum]
             mean_rc = [v * inv_act for v in rc_accum]
-            by_regime[pid] = {
-                "w": _quantize_signed_permille(mean_w, target_sum=1000),
+            entry: dict[str, Any] = {
+                "w": (
+                    [round(v * 1000.0) for v in mean_w]
+                    if is_signed
+                    else _quantize_signed_permille(mean_w, target_sum=1000)
+                ),
                 "rc": _quantize_signed_permille(mean_rc, target_sum=1000),
                 "dr": round(dr_accum * inv_act, 3),
                 "act": round((float(active_days) / float(eval_days)) * 100.0, 1),
                 "cash": round((cash_sum / float(eval_days)) * 100.0, 1),
             }
+            if is_signed:
+                entry["signed"] = True
+                entry["gross"] = round((gross_sum / float(eval_days)) * 100.0, 1)
+                entry["net"] = round((net_sum / float(eval_days)) * 100.0, 1)
+            by_regime[pid] = entry
         else:
-            by_regime[pid] = {
+            empty_entry: dict[str, Any] = {
                 "w": [0] * d,
                 "rc": [0] * d,
                 "dr": 1.0,
                 "act": 0.0,
                 "cash": 100.0,
             }
+            if is_signed:
+                empty_entry["signed"] = True
+                empty_entry["gross"] = 0.0
+                empty_entry["net"] = 0.0
+            by_regime[pid] = empty_entry
 
     return by_regime
 
@@ -966,10 +1011,10 @@ _COST_AWARE_STRATEGIES: frozenset[str] = frozenset(
 def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> BacktestResult:
     """Recompute exact net returns & costs for a cost-agnostic strategy at ``cost_bps``.
 
-    Because a cost-agnostic strategy's weights, gross returns, and drifted one-way
-    turnovers are strictly invariant to ``cost_bps`` under linear proportional costs,
-    re-evaluating transaction costs is bit-for-bit equivalent to re-running
-    ``run_portfolio_backtest`` while cutting multi-bps export runtime by >3x.
+    Because a cost-agnostic strategy's weights, gross returns (including any short borrow
+    carry), and drifted one-way turnovers are strictly invariant to linear trading
+    ``cost_bps``, re-evaluating proportional transaction costs is bit-for-bit equivalent
+    to re-running ``run_portfolio_backtest`` while cutting multi-bps export runtime by >3x.
     """
     if not result.is_linear_cost:
         raise ValueError(
@@ -978,6 +1023,7 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
         )
 
     cost_rate = cost_bps / 10_000.0
+    min_net_ret = -1.0 + 1e-6
     tx_costs: list[float] = []
     net_rets: list[float] = []
     cum_net: list[float] = []
@@ -985,7 +1031,8 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
 
     for gross_r, turn in zip(result.gross_returns, result.turnovers, strict=True):
         tx = turn * cost_rate
-        net_r = (1.0 + gross_r) * (1.0 - tx) - 1.0
+        raw_net_r = (1.0 + gross_r) * (1.0 - tx) - 1.0
+        net_r = raw_net_r if raw_net_r >= min_net_ret else min_net_ret
         net_wealth = max(1e-12, net_wealth * (1.0 + net_r))
         tx_costs.append(tx)
         net_rets.append(net_r)
@@ -1007,6 +1054,8 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
         risk_free_returns=result.risk_free_returns,
         is_linear_cost=True,
         execution_lag=result.execution_lag,
+        borrow_costs=result.borrow_costs,
+        allow_short=result.allow_short,
     )
 
 
@@ -1056,7 +1105,7 @@ def export_web_data_bundle(
         effective_weight_step = (
             int(weight_sample_step)
             if weight_sample_step is not None
-            else (10 if dataset.n_periods >= 2500 else 5)
+            else (15 if dataset.n_periods >= 4000 else (10 if dataset.n_periods >= 2500 else 5))
         )
 
         # Single-pass multi-bps Monte Carlo baseline draws (exact parity with per-bps calls).

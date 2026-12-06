@@ -276,7 +276,9 @@ def test_default_strategy_suite_hard_capped_at_31() -> None:
     assert "bocpd_schur" in keys
     assert "contextual_meta" in keys
     assert "block_ram" in keys
+    assert "ls_tsmom" in keys
     assert "adahedge_meta" not in keys  # Retired to library-only ablation in v7 PR 1
+    assert "lb_ons" not in keys  # Retired to library-only ablation in v7 PR 2
     assert "inv_vol" not in keys  # Kept strictly as library/ablation class
     assert "online_hrp" not in keys  # Kept strictly as library/ablation class
     assert "online_mdp" not in keys  # Kept strictly as library/ablation class

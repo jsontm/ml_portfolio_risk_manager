@@ -135,6 +135,9 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert "contextual_meta" in manifest["presets"]["regime"]
     assert "block_ram" in manifest["presets"]["featured"]
     assert "block_ram" in manifest["presets"]["modern_ops"]
+    assert "ls_tsmom" in manifest["presets"]["featured"]
+    assert "ls_tsmom" in manifest["presets"]["regime"]
+    assert "ls_tsmom" in manifest["presets"]["risk"]
     assert len(manifest["presets"]["featured"]) == 10
     assert manifest["datasets"]["big"]["meta_file"] == "ds_big_meta.json"
     assert manifest["datasets"]["big"]["bps_files"]["10"] == "ds_big_bps10.json"
@@ -175,6 +178,7 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert len(weights_big["tickers"]) == 15
     n_weeks = len(weights_big["dates"])
     assert 150 <= n_weeks <= 210
+    assert weights_big["strategies"]["ls_tsmom"]["signed"] is True
     for strat_id, w_obj in weights_big["strategies"].items():
         labels = w_obj["labels"]
         deltas = w_obj["series_delta_permille"]
@@ -188,7 +192,11 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
         rb_full = w_obj["risk_budget"]["full"]
         assert len(rb_full["w"]) == 15
         assert len(rb_full["rc"]) == 15
-        assert sum(rb_full["w"]) == 1000
+        if rb_full.get("signed"):
+            assert sum(abs(v) for v in rb_full["w"]) <= 1015
+            assert 0.0 <= rb_full["gross"] <= 100.1
+        else:
+            assert sum(rb_full["w"]) == 1000
         assert sum(rb_full["rc"]) == 1000
         assert rb_full["dr"] >= 1.0
         assert 0.0 < rb_full["act"] <= 100.0

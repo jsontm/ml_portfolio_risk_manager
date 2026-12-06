@@ -54,7 +54,7 @@ from src.model.risk_parity import (
     OnlineERCPortfolio,
     solve_spinu_erc,
 )
-from src.model.signals import OnlineTSMOMPortfolio
+from src.model.signals import LongShortTSMOMPortfolio, OnlineTSMOMPortfolio
 
 __all__ = [
     "AdaHedgeMetaPortfolio",
@@ -77,6 +77,7 @@ __all__ = [
     "InverseVolatilityPortfolio",
     "LogBarrierFTRLPortfolio",
     "LogBarrierONSPortfolio",
+    "LongShortTSMOMPortfolio",
     "MultiScaleDiscountedLBFTRLPortfolio",
     "OnlineERCPortfolio",
     "OnlineFeatureExtractor",

@@ -26,6 +26,7 @@ export const PALETTE_DARK = {
   online_erc: "#34d399",
   online_schur: "#fcd34d",
   tsmom_vol_scaled: "#06b6d4",
+  ls_tsmom: "#d946ef",
   bocpd_schur: "#eab308",
   adahedge_meta: "#e879f9",
   fixed_share_adahedge: "#c084fc",
@@ -61,6 +62,7 @@ export const PALETTE_LIGHT = {
   online_erc: "#059669",
   online_schur: "#92400e",
   tsmom_vol_scaled: "#0e7490",
+  ls_tsmom: "#a21caf",
   bocpd_schur: "#ca8a04",
   adahedge_meta: "#a21caf",
   fixed_share_adahedge: "#7e22ce",
@@ -620,6 +622,7 @@ export function renderAllocationStacked(
   const labels = obj.labels;
   const series = obj.series;
   const nBands = labels.length;
+  const isSigned = Boolean(obj.signed);
 
   const pad = { top: 20, right: 24, bottom: 34, left: 54 };
   const plotW = width - pad.left - pad.right;
@@ -627,59 +630,178 @@ export function renderAllocationStacked(
   const plotBox = { pad, plotW, plotH, startIdx: 0, endIdx: n - 1 };
 
   const xOf = (idx) => pad.left + (idx / Math.max(1, n - 1)) * plotW;
-  const yOf = (permille) => pad.top + ((1000 - permille) / 1000) * plotH;
-
-  const cum = new Array(nBands + 1);
-  cum[0] = new Float64Array(n);
-  for (let b = 0; b < nBands; b += 1) {
-    cum[b + 1] = new Float64Array(n);
-    for (let t = 0; t < n; t += 1) {
-      cum[b + 1][t] = Math.min(1000, cum[b][t] + series[b][t]);
-    }
-  }
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(pad.left, pad.top, plotW, plotH);
-  ctx.clip();
-
-  for (let b = 0; b < nBands; b += 1) {
-    ctx.beginPath();
-    for (let t = 0; t < n; t += 1) {
-      const px = xOf(t);
-      const py = yOf(cum[b + 1][t]);
-      if (t === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    for (let t = n - 1; t >= 0; t -= 1) {
-      ctx.lineTo(xOf(t), yOf(cum[b][t]));
-    }
-    ctx.closePath();
-    ctx.fillStyle = getAllocBandColor(b, labels[b], theme);
-    ctx.globalAlpha = labels[b] === "Cash" ? 0.55 : 0.86;
-    ctx.fill();
-  }
-  ctx.restore();
 
   const gridColor =
     theme === "light" ? "rgba(16, 22, 34, 0.14)" : "rgba(255, 255, 255, 0.14)";
   const axisText = cssVar("--text-muted");
-  ctx.font = `11px ${cssVar("--font-mono")}`;
-  ctx.textBaseline = "middle";
 
-  [0, 25, 50, 75, 100].forEach((pct) => {
-    const y = yOf(pct * 10);
-    ctx.strokeStyle = gridColor;
-    ctx.lineWidth = 1;
+  if (isSigned) {
+    // Diverging stacked chart: positive risky sleeves above 0%, negative short sleeves below 0%.
+    const riskyIndices = [];
+    for (let b = 0; b < nBands; b += 1) {
+      if (labels[b] !== "Cash") riskyIndices.push(b);
+    }
+    const rCount = riskyIndices.length;
+    const posCum = new Array(rCount + 1);
+    const negCum = new Array(rCount + 1);
+    const netArr = new Float64Array(n);
+    posCum[0] = new Float64Array(n);
+    negCum[0] = new Float64Array(n);
+
+    let maxPos = 500;
+    let minNeg = -250;
+    for (let k = 0; k < rCount; k += 1) {
+      const b = riskyIndices[k];
+      const band = series[b];
+      posCum[k + 1] = new Float64Array(n);
+      negCum[k + 1] = new Float64Array(n);
+      for (let t = 0; t < n; t += 1) {
+        const v = band[t];
+        netArr[t] += v;
+        if (v >= 0) {
+          posCum[k + 1][t] = posCum[k][t] + v;
+          negCum[k + 1][t] = negCum[k][t];
+        } else {
+          posCum[k + 1][t] = posCum[k][t];
+          negCum[k + 1][t] = negCum[k][t] + v;
+        }
+        if (posCum[k + 1][t] > maxPos) maxPos = posCum[k + 1][t];
+        if (negCum[k + 1][t] < minNeg) minNeg = negCum[k + 1][t];
+      }
+    }
+
+    const domTop = Math.min(1050, Math.ceil(maxPos / 250) * 250);
+    const domBot = Math.max(-1050, Math.floor(minNeg / 250) * 250);
+    const spanPm = Math.max(250, domTop - domBot);
+    const yOfSigned = (pm) => pad.top + ((domTop - pm) / spanPm) * plotH;
+
+    ctx.save();
     ctx.beginPath();
-    ctx.moveTo(pad.left, y);
-    ctx.lineTo(pad.left + plotW, y);
-    ctx.stroke();
+    ctx.rect(pad.left, pad.top, plotW, plotH);
+    ctx.clip();
 
-    ctx.fillStyle = axisText;
-    ctx.textAlign = "right";
-    ctx.fillText(`${pct}%`, pad.left - 8, y);
-  });
+    for (let k = 0; k < rCount; k += 1) {
+      const b = riskyIndices[k];
+      const fill = getAllocBandColor(b, labels[b], theme);
+      // Positive area above 0%
+      ctx.beginPath();
+      for (let t = 0; t < n; t += 1) {
+        const px = xOf(t);
+        const py = yOfSigned(posCum[k + 1][t]);
+        if (t === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      for (let t = n - 1; t >= 0; t -= 1) {
+        ctx.lineTo(xOf(t), yOfSigned(posCum[k][t]));
+      }
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.globalAlpha = 0.86;
+      ctx.fill();
+
+      // Negative (short) area below 0%
+      ctx.beginPath();
+      for (let t = 0; t < n; t += 1) {
+        const px = xOf(t);
+        const py = yOfSigned(negCum[k + 1][t]);
+        if (t === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      for (let t = n - 1; t >= 0; t -= 1) {
+        ctx.lineTo(xOf(t), yOfSigned(negCum[k][t]));
+      }
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.globalAlpha = 0.72;
+      ctx.fill();
+    }
+
+    // Crisp dashed Net Exposure overlay line
+    ctx.globalAlpha = 0.95;
+    ctx.strokeStyle = theme === "light" ? "#0f172a" : "#f8fafc";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    for (let t = 0; t < n; t += 1) {
+      const px = xOf(t);
+      const py = yOfSigned(netArr[t]);
+      if (t === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    ctx.font = `11px ${cssVar("--font-mono")}`;
+    ctx.textBaseline = "middle";
+    for (let pm = domBot; pm <= domTop; pm += 250) {
+      const y = yOfSigned(pm);
+      const isZero = pm === 0;
+      ctx.strokeStyle = isZero ? cssVar("--border-strong") : gridColor;
+      ctx.lineWidth = isZero ? 1.5 : 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = isZero ? cssVar("--text-primary") : axisText;
+      ctx.textAlign = "right";
+      const pct = Math.round(pm / 10);
+      const sign = pct > 0 ? "+" : "";
+      ctx.fillText(`${sign}${pct}%`, pad.left - 8, y);
+    }
+  } else {
+    const yOf = (permille) => pad.top + ((1000 - permille) / 1000) * plotH;
+
+    const cum = new Array(nBands + 1);
+    cum[0] = new Float64Array(n);
+    for (let b = 0; b < nBands; b += 1) {
+      cum[b + 1] = new Float64Array(n);
+      for (let t = 0; t < n; t += 1) {
+        cum[b + 1][t] = Math.min(1000, cum[b][t] + series[b][t]);
+      }
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.left, pad.top, plotW, plotH);
+    ctx.clip();
+
+    for (let b = 0; b < nBands; b += 1) {
+      ctx.beginPath();
+      for (let t = 0; t < n; t += 1) {
+        const px = xOf(t);
+        const py = yOf(cum[b + 1][t]);
+        if (t === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      for (let t = n - 1; t >= 0; t -= 1) {
+        ctx.lineTo(xOf(t), yOf(cum[b][t]));
+      }
+      ctx.closePath();
+      ctx.fillStyle = getAllocBandColor(b, labels[b], theme);
+      ctx.globalAlpha = labels[b] === "Cash" ? 0.55 : 0.86;
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.font = `11px ${cssVar("--font-mono")}`;
+    ctx.textBaseline = "middle";
+
+    [0, 25, 50, 75, 100].forEach((pct) => {
+      const y = yOf(pct * 10);
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = axisText;
+      ctx.textAlign = "right";
+      ctx.fillText(`${pct}%`, pad.left - 8, y);
+    });
+  }
 
   const xTickCount = Math.min(6, Math.max(3, Math.floor(plotW / 120)));
   ctx.textBaseline = "top";
@@ -1396,8 +1518,9 @@ export function renderEulerRiskBudget(
     .map((ticker, i) => {
       const weightPct = (rb.w[i] || 0) / 10.0;
       const riskPct = (rb.rc[i] || 0) / 10.0;
+      const absW = Math.abs(weightPct);
       const ratio =
-        weightPct > 0.05 ? riskPct / weightPct : riskPct === 0 ? 0 : null;
+        absW > 0.05 ? riskPct / absW : riskPct === 0 ? 0 : null;
       return {
         ticker,
         weightPct,
@@ -1406,14 +1529,17 @@ export function renderEulerRiskBudget(
         isHedge: riskPct < -0.05,
       };
     })
-    .sort((a, b) => b.riskPct - a.riskPct || b.weightPct - a.weightPct);
+    .sort((a, b) => b.riskPct - a.riskPct || Math.abs(b.weightPct) - Math.abs(a.weightPct));
 
   const d = items.length;
   const pad = { top: 22, right: 56, bottom: 30, left: 66 };
   const plotW = Math.max(80, width - pad.left - pad.right);
   const plotH = Math.max(80, height - pad.top - pad.bottom);
 
-  const rawMin = Math.min(0, ...items.map((it) => it.riskPct));
+  const rawMin = Math.min(
+    0,
+    ...items.map((it) => Math.min(it.weightPct, it.riskPct)),
+  );
   const rawMax = Math.max(
     100 / d,
     ...items.map((it) => Math.max(it.weightPct, it.riskPct)),
@@ -1531,15 +1657,23 @@ export function renderEulerRiskBudget(
     ctx.textBaseline = "middle";
     ctx.fillText(it.ticker, pad.left - 10, yCenter);
 
-    // 1. Capital Weight bar (always >= 0, extending right of 0%)
+    // 1. Capital Weight bar (extends right of 0% for long, left of 0% for short)
     const wEnd = xOf(it.weightPct);
-    const wLen = Math.max(0, wEnd - xZero);
+    const wX = Math.min(xZero, wEnd);
+    const wLen = Math.abs(wEnd - xZero);
+    const isWShort = it.weightPct < 0;
     if (wLen > 0.4) {
       ctx.save();
       ctx.fillStyle = colors.weight;
-      ctx.globalAlpha = isHovered ? 0.98 : 0.8;
+      ctx.globalAlpha = isHovered ? 0.98 : isWShort ? 0.68 : 0.8;
       ctx.beginPath();
-      ctx.roundRect(xZero, yWBar, wLen, barH, [0, 2.5, 2.5, 0]);
+      ctx.roundRect(
+        wX,
+        yWBar,
+        wLen,
+        barH,
+        isWShort ? [2.5, 0, 0, 2.5] : [0, 2.5, 2.5, 0],
+      );
       ctx.fill();
       ctx.restore();
     }
