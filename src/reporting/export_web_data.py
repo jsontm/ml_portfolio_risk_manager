@@ -30,6 +30,7 @@ from typing import Any
 from src.data.api_calls import REPO_ROOT
 from src.data.json_functions import AlignedStockDataset
 from src.model.portfolio_oco import EpsilonGreedyPortfolio
+from src.reporting.attribution import build_dataset_factors
 from src.reporting.main_report import (
     DEFAULT_OUTPUT_DIR,
     EPSILON_SWEEP_VALUES,
@@ -45,6 +46,12 @@ from src.reporting.metrics import (
     run_portfolio_backtest,
     simulate_random_choice_baseline_multi_bps,
 )
+from src.reporting.walk_forward import (
+    SelectionMetric,
+    WindowMode,
+    resolve_default_walk_forward_schedule,
+    run_embargoed_walk_forward,
+)
 
 DEFAULT_WEB_DATA_DIR: Path = REPO_ROOT / "web" / "data"
 DEFAULT_WEB_DATA_PATH: Path = DEFAULT_WEB_DATA_DIR / "backtest_explorer.json"
@@ -56,10 +63,12 @@ MANIFEST_BUDGET_BYTES: int = 25_000
 DATASET_META_BUDGET_BYTES: int = 120_000
 DATASET_BPS_BUDGET_BYTES: int = 614_400  # 600 KiB
 WEIGHTS_PAYLOAD_BUDGET_BYTES: int = 350_000
+FACTORS_BUDGET_BYTES: int = 100_000
 
 _DS_META_RE = re.compile(r"ds_[a-z0-9_]+_meta\.json")
 _DS_BPS_RE = re.compile(r"ds_[a-z0-9_]+_bps[0-9]+(?:\.[0-9]+)?\.json")
 _WEIGHTS_RE = re.compile(r"weights_[a-z0-9_]+\.json")
+_FACTORS_RE = re.compile(r"factors_[a-z0-9_]+\.json")
 
 
 def encode_delta_bps(values: Sequence[float], *, scale: float = 10_000.0) -> list[int]:
@@ -163,6 +172,17 @@ def decode_rf_ann_bps_delta(
     return out
 
 
+def encode_factor_bps(values: Sequence[float], *, scale: float = 10_000.0) -> list[int]:
+    """Encode daily excess factor returns as signed integer basis points."""
+    return [round(float(val) * scale) for val in values]
+
+
+def decode_factor_bps(values_bps: Sequence[int], *, scale: float = 10_000.0) -> list[float]:
+    """Reconstruct daily excess factor returns from signed integer basis points."""
+    inv_scale = 1.0 / scale
+    return [float(int(v)) * inv_scale for v in values_bps]
+
+
 def _budget_for_bundle_filename(fname: str) -> int | None:
     if fname == "manifest.json":
         return MANIFEST_BUDGET_BYTES
@@ -172,6 +192,8 @@ def _budget_for_bundle_filename(fname: str) -> int | None:
         return DATASET_BPS_BUDGET_BYTES
     if _WEIGHTS_RE.fullmatch(fname):
         return WEIGHTS_PAYLOAD_BUDGET_BYTES
+    if _FACTORS_RE.fullmatch(fname):
+        return FACTORS_BUDGET_BYTES
     return None
 
 
@@ -1059,6 +1081,158 @@ def _reprice_backtest_result(result: BacktestResult, cost_bps: float) -> Backtes
     )
 
 
+_WF_METRICS: tuple[SelectionMetric, ...] = ("sharpe", "calmar", "return")
+_WF_WINDOWS: tuple[WindowMode, ...] = ("expanding", "rolling")
+
+
+def build_compact_walk_forward_ledgers(
+    dataset: AlignedStockDataset,
+    results_by_name: Mapping[str, BacktestResult],
+    strategy_ids: Sequence[str],
+    *,
+    dataset_name: str,
+    equal_weight_result: BacktestResult,
+    cost_bps: float,
+) -> dict[str, Any] | None:
+    """Build compact exact-splice Walk-Forward CV fold ledgers for a web bps snapshot.
+
+    Runs single-pass embargoed walk-forward CV across ``(sharpe, calmar, return) x
+    (expanding, rolling)`` with ``top_m=1`` using precomputed ``BacktestResult`` objects
+    (zero extra strategy simulations). Each fold stores the exact day-0
+    ``boundary_cost_factor = (1 + r_stitched[t0]) / (1 + r_winner[t0])`` so splicing the
+    winner's trace reproduces Python's exact stitched OOS wealth curve to ``< 1e-12``.
+    """
+    min_train, test_days, embargo_days = resolve_default_walk_forward_schedule(dataset.n_periods)
+    if dataset.n_periods < min_train + embargo_days + 2 * test_days:
+        return None
+
+    non_ew_map = {
+        sid: res for sid, res in results_by_name.items() if sid != "equal_weight"
+    }
+    if len(non_ew_map) < 2:
+        return None
+
+    id_to_idx = {sid: idx for idx, sid in enumerate(strategy_ids)}
+    oos_start = min_train + embargo_days
+    ew_denom = 1.0 + equal_weight_result.net_returns[oos_start]
+    ew_raw_factor = (
+        (1.0 + equal_weight_result.gross_returns[oos_start]) / ew_denom
+        if ew_denom > 1e-12
+        else 1.0
+    )
+    ew_day0_factor: int | float = (
+        1 if abs(ew_raw_factor - 1.0) <= 1e-13 else round(ew_raw_factor, 13)
+    )
+
+    runs: dict[str, Any] = {}
+    for metric in _WF_METRICS:
+        for window_mode in _WF_WINDOWS:
+            wf = run_embargoed_walk_forward(
+                dataset,
+                non_ew_map,
+                dataset_name=dataset_name,
+                equal_weight_result=equal_weight_result,
+                min_train_days=min_train,
+                test_days=test_days,
+                embargo_days=embargo_days,
+                selection_metric=metric,
+                window_mode=window_mode,
+                top_m=1,
+                cost_bps=cost_bps,
+            )
+            stitched_net = wf.stitched_result.net_returns
+            compact_folds: list[list[Any]] = []
+            for fold in wf.folds:
+                winner_id = fold.selected_strategies[0]
+                winner_idx = id_to_idx[winner_id]
+                rel_t0 = fold.test_start - oos_start
+                w_denom = 1.0 + non_ew_map[winner_id].net_returns[fold.test_start]
+                raw_bcf = (
+                    (1.0 + stitched_net[rel_t0]) / w_denom if w_denom > 1e-12 else 1.0
+                )
+                bcf: int | float = 1 if abs(raw_bcf - 1.0) <= 1e-13 else round(raw_bcf, 13)
+                compact_folds.append(
+                    [
+                        winner_idx,
+                        fold.test_start,
+                        fold.test_end,
+                        round(fold.is_score, 4),
+                        round(fold.oos_return, 6),
+                        bcf,
+                        round(fold.boundary_switch_cost * 10_000.0, 2),
+                    ]
+                )
+
+            oos_m = wf.oos_metrics
+            ew_m = wf.ew_oos_metrics
+            runs[f"{metric}_{window_mode}"] = {
+                "folds": compact_folds,
+                "summary": {
+                    "oos_ret": round(oos_m.cumulative_return, 6),
+                    "oos_cagr": round(oos_m.cagr, 6),
+                    "oos_sharpe": round(oos_m.sharpe_ratio, 4),
+                    "oos_max_dd": round(oos_m.max_drawdown, 6),
+                    "ew_ret": round(ew_m.cumulative_return, 6),
+                    "ew_cagr": round(ew_m.cagr, 6),
+                    "ew_sharpe": round(ew_m.sharpe_ratio, 4),
+                    "ew_max_dd": round(ew_m.max_drawdown, 6),
+                    "oos_e_value": _round_opt(oos_m.e_value_vs_ew, 4),
+                    "mean_is_sharpe": round(wf.mean_is_sharpe, 4),
+                    "is_oos_ratio": _round_opt(wf.sharpe_degradation_ratio, 4),
+                    "n_switches": wf.n_switches,
+                    "switch_cost_bps": round(wf.total_switch_cost_bps, 2),
+                    "switch_drag": round(wf.switching_cost_drag, 6),
+                },
+            }
+
+    return {
+        "min_train_days": min_train,
+        "test_days": test_days,
+        "embargo_days": embargo_days,
+        "oos_start": oos_start,
+        "ew_day0_factor": ew_day0_factor,
+        "runs": runs,
+    }
+
+
+def splice_walk_forward_wealth(
+    folds: Sequence[Sequence[Any]],
+    oos_start: int,
+    cum_traces_by_id: Mapping[str, Sequence[float]],
+    strategy_ids: Sequence[str],
+) -> list[float]:
+    """Reconstruct exact stitched OOS cumulative returns from compact walk-forward folds.
+
+    Applies each fold's exact day-0 ``boundary_cost_factor`` across
+    ``[test_start, test_end)``, matching ``run_embargoed_walk_forward`` algebraically to
+    ``< 1e-12`` when given full-precision cumulative return traces.
+    """
+    if not folds:
+        return []
+    n_oos = int(folds[-1][2]) - oos_start
+    oos_cum: list[float] = [0.0] * n_oos
+    prev_fold_wealth = 1.0
+
+    for fold in folds:
+        winner_idx = int(fold[0])
+        test_start = int(fold[1])
+        test_end = int(fold[2])
+        bcf = float(fold[5])
+        winner_id = strategy_ids[winner_idx]
+        w_cum = cum_traces_by_id[winner_id]
+        base_wealth = (1.0 + float(w_cum[test_start - 1])) if test_start > 0 else 1.0
+        scale = prev_fold_wealth * bcf / max(1e-12, base_wealth)
+
+        last_w = prev_fold_wealth
+        for t in range(test_start, test_end):
+            w_t = max(1e-12, scale * (1.0 + float(w_cum[t])))
+            oos_cum[t - oos_start] = w_t - 1.0
+            last_w = w_t
+        prev_fold_wealth = last_w
+
+    return oos_cum
+
+
 def export_web_data_bundle(
     output_dir: Path | str = DEFAULT_WEB_DATA_DIR,
     *,
@@ -1144,6 +1318,7 @@ def export_web_data_bundle(
         weight_dates: list[str] = []
         bps_files: dict[str, str] = {}
         causal_covs = precompute_causal_ewma_covariances(dataset)
+        factor_set = build_dataset_factors(dataset, dataset_name=ds_key)
 
         for bps in clean_bps:
             bps_key = f"{bps:g}"
@@ -1189,10 +1364,12 @@ def export_web_data_bundle(
             # for uniform 0.5-bps relative precision across 20-year horizons at <=600 KiB/chunk.
             traces_log_bps_delta: dict[str, list[int]] = {}
             strat_summaries: list[dict[str, Any]] = []
+            results_by_name: dict[str, BacktestResult] = {}
             for res, metrics in zip(ordered_results, metrics_list, strict=True):
                 s_name = metrics.strategy_name
                 if s_name not in STRATEGY_METADATA:
                     continue
+                results_by_name[s_name] = res
                 traces_log_bps_delta[s_name] = encode_log_bps_delta(
                     res.cumulative_net_returns,
                     scale=10_000.0,
@@ -1213,6 +1390,15 @@ def export_web_data_bundle(
                     if not weight_dates:
                         weight_dates = w_dates
                     weights_strategies[s_name] = w_payload
+
+            wf_ledgers = build_compact_walk_forward_ledgers(
+                dataset,
+                results_by_name,
+                [s["id"] for s in strat_summaries],
+                dataset_name=ds_key,
+                equal_weight_result=ew_res,
+                cost_bps=bps,
+            )
 
             eps_sweep = [
                 {
@@ -1240,10 +1426,13 @@ def export_web_data_bundle(
                 "traces_log_bps_delta": traces_log_bps_delta,
                 "epsilon_sweep": eps_sweep,
             }
+            if wf_ledgers is not None:
+                bps_payload["walk_forward"] = wf_ledgers
             written_paths[bps_filename] = _atomic_write_json(out_dir / bps_filename, bps_payload)
 
         meta_filename = f"ds_{ds_key}_meta.json"
         weights_filename = f"weights_{ds_key}.json"
+        factors_filename = f"factors_{ds_key}.json"
 
         meta_payload: dict[str, Any] = {
             "schema_version": BUNDLE_SCHEMA_VERSION,
@@ -1279,10 +1468,35 @@ def export_web_data_bundle(
             "strategies": weights_strategies,
         }
 
+        factors_payload: dict[str, Any] = {
+            "schema_version": BUNDLE_SCHEMA_VERSION,
+            "id": ds_key,
+            "model_type": factor_set.model_type,
+            "n_periods": factor_set.n_periods,
+            "scale": 10000,
+            "factors": [
+                {
+                    "id": fname,
+                    "label": flabel,
+                    "excess_bps": encode_factor_bps(fseries, scale=10_000.0),
+                }
+                for fname, flabel, fseries in zip(
+                    factor_set.factor_names,
+                    factor_set.factor_labels,
+                    factor_set.factor_excess_returns,
+                    strict=True,
+                )
+            ],
+        }
+
         written_paths[meta_filename] = _atomic_write_json(out_dir / meta_filename, meta_payload)
         written_paths[weights_filename] = _atomic_write_json(
             out_dir / weights_filename,
             weights_payload,
+        )
+        written_paths[factors_filename] = _atomic_write_json(
+            out_dir / factors_filename,
+            factors_payload,
         )
 
         manifest_datasets[ds_key] = {
@@ -1298,6 +1512,7 @@ def export_web_data_bundle(
             "meta_file": meta_filename,
             "bps_files": bps_files,
             "weights_file": weights_filename,
+            "factors_file": factors_filename,
             "regime_presets": ds_meta["regime_presets"],
         }
 

@@ -110,6 +110,7 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert "ds_increasing_meta.json" in written
     assert "ds_mixed_meta.json" in written
     assert "weights_big.json" in written
+    assert "factors_big.json" in written
     assert "ds_big.json" not in written
 
     # Fail-closed hard payload budgets enforced via verify_bundle_budgets.
@@ -119,6 +120,7 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     for bps_k in ("0", "10", "25", "50"):
         assert sizes[f"ds_big_bps{bps_k}.json"] <= 614_400
     assert sizes["weights_big.json"] <= 350_000
+    assert sizes["factors_big.json"] <= 100_000
 
     manifest = json.loads(written["manifest.json"].read_text(encoding="utf-8"))
     assert manifest["schema_version"] == BUNDLE_SCHEMA_VERSION == 4
@@ -141,12 +143,19 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert len(manifest["presets"]["featured"]) == 10
     assert manifest["datasets"]["big"]["meta_file"] == "ds_big_meta.json"
     assert manifest["datasets"]["big"]["bps_files"]["10"] == "ds_big_bps10.json"
+    assert manifest["datasets"]["big"]["factors_file"] == "factors_big.json"
 
     ds_meta = json.loads(written["ds_big_meta.json"].read_text(encoding="utf-8"))
     assert ds_meta["schema_version"] == BUNDLE_SCHEMA_VERSION
     assert ds_meta["trace_encoding"] == "log_bps_delta"
     assert "rf_ann_bps_delta" not in ds_meta
     assert "by_bps" not in ds_meta
+
+    factors_big = json.loads(written["factors_big.json"].read_text(encoding="utf-8"))
+    assert factors_big["schema_version"] == BUNDLE_SCHEMA_VERSION
+    assert factors_big["model_type"] == "equity_style"
+    assert [f["id"] for f in factors_big["factors"]] == ["MKT", "TREND", "LOWVOL"]
+    assert all(len(f["excess_bps"]) == ds_meta["n_periods"] for f in factors_big["factors"])
 
     # Verify cost-aware strategies and MC medians reflect real bps impact.
     snap_0 = json.loads(written["ds_big_bps0.json"].read_text(encoding="utf-8"))
@@ -161,6 +170,17 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
         assert "traces_log_bps_delta" in snap
         assert "traces_delta_bps" not in snap
         assert "traces_bps" not in snap
+        wf = snap["walk_forward"]
+        assert wf["oos_start"] == wf["min_train_days"] + wf["embargo_days"]
+        assert set(wf["runs"].keys()) == {
+            "sharpe_expanding",
+            "sharpe_rolling",
+            "calmar_expanding",
+            "calmar_rolling",
+            "return_expanding",
+            "return_rolling",
+        }
+        assert len(wf["runs"]["sharpe_expanding"]["folds"]) >= 2
         for strat in snap["strategies"]:
             delta_trace = snap["traces_log_bps_delta"][strat["id"]]
             assert len(delta_trace) == ds_meta["n_periods"]
