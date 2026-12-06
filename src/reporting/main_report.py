@@ -16,7 +16,6 @@ from src.model.modern_ops import (
     CompositeCostLBFTRLPortfolio,
     DampedOnlineNewtonPortfolio,
     LogBarrierFTRLPortfolio,
-    LogBarrierONSPortfolio,
     MultiScaleDiscountedLBFTRLPortfolio,
     SoftBayesPortfolio,
     TsallisINFPortfolio,
@@ -41,7 +40,7 @@ from src.model.regime_ml import (
     ContextualMetaPortfolio,
 )
 from src.model.risk_parity import OnlineERCPortfolio
-from src.model.signals import OnlineTSMOMPortfolio
+from src.model.signals import LongShortTSMOMPortfolio, OnlineTSMOMPortfolio
 from src.reporting.metrics import (
     BacktestResult,
     CostModel,
@@ -385,12 +384,25 @@ def build_default_strategies(
             ),
         ),
         (
-            "lb_ons",
-            LogBarrierONSPortfolio(
-                beta=0.5,
-                damping_per_asset=2.0,
-                barrier_weight=0.15,
-                name="lb_ons",
+            "ls_tsmom",
+            LongShortTSMOMPortfolio(
+                long_horizons=(21, 63, 126, 252),
+                short_horizons=(63, 126, 252),
+                vol_half_life=63.0,
+                target_annual_vol=0.12,
+                long_signal_scale=1.5,
+                short_signal_scale=1.25,
+                short_deadzone=0.35,
+                short_vol_fraction=0.85,
+                max_long_weight=0.35,
+                max_single_short=0.20,
+                max_short_gross=0.50,
+                max_gross_leverage=1.0,
+                short_borrow_bps=50.0,
+                min_obs=21,
+                rebalance_every=5,
+                trade_smoothing=0.25,
+                name="ls_tsmom",
             ),
         ),
         (

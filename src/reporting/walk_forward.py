@@ -18,7 +18,6 @@ contiguous out-of-sample (OOS) model selection with an explicit temporal embargo
 from __future__ import annotations
 
 import math
-import operator
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from src.reporting.metrics import (
     BacktestResult,
     CostModel,
     PortfolioMetrics,
+    _advance_portfolio_step,
     compute_portfolio_metrics,
     run_portfolio_backtest,
 )
@@ -255,16 +255,20 @@ def _reprice_weights_over_oos(
     oos_start: int,
     daily_weights: Sequence[tuple[float, ...]],
     active_cost: CostModel,
+    allow_short: bool = False,
+    trading_days: int = 252,
 ) -> tuple[BacktestResult, list[float]]:
     """Reprice daily target weights over ``[oos_start, T)`` with exact drifted turnover."""
     n_periods = dataset.n_periods
-    n_assets = dataset.n_assets
     n_oos = n_periods - oos_start
     if len(daily_weights) != n_oos:
         raise ValueError(
             f"Expected {n_oos} OOS weight vectors, got {len(daily_weights)}."
         )
 
+    effective_allow_short = allow_short or any(
+        w < -1e-9 for row_w in daily_weights for w in row_w
+    )
     cost_rate = active_cost.linear_bps / 10_000.0
     is_linear_cost = active_cost.is_linear_only
     rf_series = dataset.risk_free_returns
@@ -299,6 +303,7 @@ def _reprice_weights_over_oos(
     net_rets: list[float] = []
     turnovers: list[float] = []
     tx_costs: list[float] = []
+    borrow_costs: list[float] = []
     cum_gross: list[float] = []
     cum_net: list[float] = []
     chosen_assets: list[int] = []
@@ -313,47 +318,34 @@ def _reprice_weights_over_oos(
         row = dataset.return_matrix[t]
         rf_t = rf_series[t] if rf_series is not None else 0.0
         w_t = daily_weights[offset]
-        c_t = max(0.0, 1.0 - sum(w_t))
 
-        if drifted_w is None:
-            turnover = 0.0
-            tx_cost = 0.0
-        else:
-            asset_diff = sum(abs(w - dw) for w, dw in zip(w_t, drifted_w, strict=True))
-            turnover = 0.5 * (asset_diff + abs(c_t - drifted_cash))
-            linear_cost = turnover * cost_rate
-            if is_linear_cost or ewma_asset_var is None:
-                tx_cost = linear_cost
-            else:
-                spread_cost = 0.0
-                impact_cost = 0.0
-                for idx, (w_i, dw_i) in enumerate(zip(w_t, drifted_w, strict=True)):
-                    delta_w = abs(w_i - dw_i)
-                    if delta_w <= 0.0:
-                        continue
-                    sigma_i = math.sqrt(max(0.0, ewma_asset_var[idx]))
-                    spread_cost += active_cost.half_spread_vol_mult * sigma_i * delta_w
-                    impact_cost += (
-                        active_cost.impact_vol_mult
-                        * sigma_i
-                        * sqrt_adv_ratios[idx]
-                        * (delta_w ** 1.5)
-                    )
-                tx_cost = min(0.99, linear_cost + spread_cost + impact_cost)
-
-        gross_ret = sum(map(operator.mul, w_t, row)) + c_t * rf_t
-        net_ret = (1.0 + gross_ret) * (1.0 - tx_cost) - 1.0
+        (
+            c_t,
+            turnover,
+            tx_cost,
+            borrow_cost,
+            gross_ret,
+            net_ret,
+            drifted_w,
+            drifted_cash,
+            best_idx,
+        ) = _advance_portfolio_step(
+            weights=w_t,
+            row=row,
+            day_cash_ret=rf_t,
+            drifted_w=drifted_w,
+            drifted_cash=drifted_cash,
+            active_cost=active_cost,
+            cost_rate=cost_rate,
+            is_linear_cost=is_linear_cost,
+            ewma_asset_var=ewma_asset_var,
+            sqrt_adv_ratios=sqrt_adv_ratios,
+            allow_short=effective_allow_short,
+            trading_days=trading_days,
+        )
 
         gross_wealth = max(_MIN_WEALTH, gross_wealth * (1.0 + gross_ret))
         net_wealth = max(_MIN_WEALTH, net_wealth * (1.0 + net_ret))
-
-        denom = 1.0 + gross_ret
-        if denom > _MIN_WEALTH:
-            drifted_w = [w * (1.0 + r) / denom for w, r in zip(w_t, row, strict=True)]
-            drifted_cash = c_t * (1.0 + rf_t) / denom
-        else:
-            drifted_w = [0.0] * n_assets
-            drifted_cash = 1.0
 
         if not is_linear_cost:
             if ewma_asset_var is None:
@@ -365,13 +357,13 @@ def _reprice_weights_over_oos(
                     for v, r in zip(ewma_asset_var, row, strict=True)
                 ]
 
-        best_idx = max(range(n_assets), key=w_t.__getitem__)
         weights_hist.append(w_t)
         cash_hist.append(c_t)
         gross_rets.append(gross_ret)
         net_rets.append(net_ret)
         turnovers.append(turnover)
         tx_costs.append(tx_cost)
+        borrow_costs.append(borrow_cost)
         cum_gross.append(gross_wealth - 1.0)
         cum_net.append(net_wealth - 1.0)
         chosen_assets.append(best_idx)
@@ -393,6 +385,8 @@ def _reprice_weights_over_oos(
         risk_free_returns=oos_rf,
         is_linear_cost=is_linear_cost,
         execution_lag=0,
+        borrow_costs=tuple(borrow_costs),
+        allow_short=effective_allow_short,
     )
     return result, tx_costs
 
@@ -558,12 +552,15 @@ def run_embargoed_walk_forward(
 
     # 3. Reprice stitched weights across [oos_start, n_periods) with exact drifted turnover.
     stitched_name = f"walk_forward_{selection_metric}"
+    any_short_candidate = any(res.allow_short for res in candidate_results.values())
     stitched_res, tx_costs = _reprice_weights_over_oos(
         strategy_name=stitched_name,
         dataset=dataset,
         oos_start=oos_start,
         daily_weights=stitched_weights,
         active_cost=active_cost,
+        allow_short=any_short_candidate,
+        trading_days=trading_days,
     )
 
     # Reprice Equal-Weight over the exact same OOS span for apples-to-apples inference.
@@ -578,6 +575,8 @@ def run_embargoed_walk_forward(
         oos_start=oos_start,
         daily_weights=ew_oos_weights,
         active_cost=active_cost,
+        allow_short=False,
+        trading_days=trading_days,
     )
 
     oos_dataset = _slice_dataset_oos(dataset, oos_start)

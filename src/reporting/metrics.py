@@ -21,6 +21,7 @@ from src.model.portfolio_oco import PortfolioStrategy
 from src.reporting.evalues import adjust_e_values_ebh, numeraire_betting_e_process
 
 _MIN_WEALTH = 1e-12
+_MIN_GROSS_RET = -1.0 + 1e-6
 _EULER_MASCHERONI = 0.5772156649015329
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
@@ -559,7 +560,7 @@ def simulate_random_choice_baseline_multi_bps(
 
 @dataclass(frozen=True)
 class CostModel:
-    """Institutional microstructure transaction-cost model.
+    """Institutional microstructure transaction-cost and short-financing model.
 
     Per-rebalance cost fraction on day ``t >= 1`` combines:
       - Proportional one-way fee: ``turnover_t * linear_bps / 10_000``
@@ -571,7 +572,9 @@ class CostModel:
     where ``sigma_{t,i}`` is strictly causal EWMA daily asset volatility computed from
     ``returns[0..t-1]`` only, and ``rho_i = AUM / ADV_i`` is the asset's participation
     ratio (``adv_ratios_by_ticker[ticker]`` when provided, else ``aum_to_adv``).
-    Day 0 always incurs zero transaction cost, and total daily cost is capped below ``0.99``.
+    For opt-in long-short strategies (``allow_short=True``), daily short borrow carry is
+    deducted from gross return as ``(sum_i max(0, -w_{t,i})) * short_borrow_bps / (10_000 * 252)``.
+    Day 0 incurs zero transaction cost, and total daily trading cost is capped below ``0.99``.
     """
 
     linear_bps: float = 0.0
@@ -580,6 +583,7 @@ class CostModel:
     aum_to_adv: float = 0.01
     adv_ratios_by_ticker: Mapping[str, float] | None = None
     vol_span: int = 20
+    short_borrow_bps: float = 50.0
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -587,6 +591,7 @@ class CostModel:
             "half_spread_vol_mult",
             "impact_vol_mult",
             "aum_to_adv",
+            "short_borrow_bps",
         ):
             val = getattr(self, field_name)
             if not math.isfinite(val) or val < 0.0:
@@ -602,7 +607,7 @@ class CostModel:
 
     @property
     def is_linear_only(self) -> bool:
-        """Return True iff only the proportional linear_bps term is active."""
+        """Return True iff only the proportional linear_bps trading-cost term is active."""
         return self.half_spread_vol_mult == 0.0 and self.impact_vol_mult == 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -618,6 +623,7 @@ class CostModel:
                 else None
             ),
             "vol_span": self.vol_span,
+            "short_borrow_bps": self.short_borrow_bps,
         }
 
 
@@ -640,12 +646,17 @@ class BacktestResult:
     risk_free_returns: tuple[float, ...] | None = None
     is_linear_cost: bool = True
     execution_lag: int = 0
+    borrow_costs: tuple[float, ...] = ()
+    allow_short: bool = False
 
 
 def _sanitize_weights(
     raw_weights: Sequence[float],
     n_assets: int,
     strategy_name: str,
+    *,
+    allow_short: bool = False,
+    max_gross_leverage: float = 1.0,
 ) -> list[float]:
     if len(raw_weights) != n_assets:
         raise ValueError(
@@ -653,18 +664,153 @@ def _sanitize_weights(
             f"expected {n_assets}."
         )
     weights = [float(w) for w in raw_weights]
-    if any(not math.isfinite(w) or w < -1e-9 for w in weights):
-        raise ValueError(f"Strategy {strategy_name!r} produced invalid weights: {weights!r}")
-    weights = [max(0.0, w) for w in weights]
-    total_w = sum(weights)
-    if total_w > 1.0 + 1e-6:
+    if not allow_short:
+        if any(not math.isfinite(w) or w < -1e-9 for w in weights):
+            raise ValueError(f"Strategy {strategy_name!r} produced invalid weights: {weights!r}")
+        weights = [max(0.0, w) for w in weights]
+        total_w = sum(weights)
+        if total_w > 1.0 + 1e-6:
+            raise ValueError(
+                f"Strategy {strategy_name!r} weights sum to {total_w:.6f} > 1.0 "
+                "(unlevered required)."
+            )
+        if total_w > 1.0:
+            weights = [w / total_w for w in weights]
+        return weights
+
+    if any(not math.isfinite(w) for w in weights):
+        raise ValueError(f"Strategy {strategy_name!r} produced non-finite weights: {weights!r}")
+    gross_w = sum(abs(w) for w in weights)
+    if gross_w > max_gross_leverage + 1e-6:
         raise ValueError(
-            f"Strategy {strategy_name!r} weights sum to {total_w:.6f} > 1.0 "
-            "(unlevered required)."
+            f"Strategy {strategy_name!r} gross leverage {gross_w:.6f} exceeds "
+            f"max_gross_leverage={max_gross_leverage:.6f}."
         )
-    if total_w > 1.0:
-        weights = [w / total_w for w in weights]
+    if gross_w > max_gross_leverage and gross_w > 0.0:
+        scale = max_gross_leverage / gross_w
+        weights = [w * scale for w in weights]
     return weights
+
+
+def _advance_portfolio_step(
+    *,
+    weights: Sequence[float],
+    row: Sequence[float],
+    day_cash_ret: float,
+    drifted_w: Sequence[float] | None,
+    drifted_cash: float,
+    active_cost: CostModel,
+    cost_rate: float,
+    is_linear_cost: bool,
+    ewma_asset_var: Sequence[float] | None,
+    sqrt_adv_ratios: Sequence[float],
+    allow_short: bool = False,
+    trading_days: int = 252,
+) -> tuple[
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    list[float],
+    float,
+    int,
+]:
+    """Advance one strictly causal self-financing portfolio step (shared by backtest & WF).
+
+    Returns ``(cash_w, turnover, tx_cost, borrow_cost, gross_ret, net_ret,
+    next_drifted_w, next_drifted_cash, best_idx)``.
+
+    For ``allow_short=False``, all floating-point operations preserve exact long-only
+    v6 parity. For ``allow_short=True``, implements cash-collateralized self-financing
+    accounting with cash balance ``c_t = 1 - sum_i w_{t,i}`` (free cash plus short-sale
+    collateral proceeds), daily short-borrow carry ``b_t = (sum_i max(0, -w_{t,i})) *
+    short_borrow_bps / (10_000 * trading_days)``, exact drifted conservation
+    ``sum_i w_drift_i + c_drift == 1.0``, and a wealth liquidation absorber
+    (``gross_ret, net_ret >= -1.0 + 1e-6``) so downstream e-processes remain well-defined.
+    """
+    n_assets = len(weights)
+    cash_w = (1.0 - sum(weights)) if allow_short else max(0.0, 1.0 - sum(weights))
+
+    # 1. One-way turnover and microstructure transaction cost against drifted weights.
+    if drifted_w is None:
+        turnover = 0.0
+        tx_cost = 0.0
+    else:
+        asset_diff = sum(abs(w - dw) for w, dw in zip(weights, drifted_w, strict=True))
+        turnover = 0.5 * (asset_diff + abs(cash_w - drifted_cash))
+        linear_cost = turnover * cost_rate
+        if is_linear_cost or ewma_asset_var is None:
+            tx_cost = linear_cost
+        else:
+            spread_cost = 0.0
+            impact_cost = 0.0
+            for idx, (w_i, dw_i) in enumerate(zip(weights, drifted_w, strict=True)):
+                delta_w = abs(w_i - dw_i)
+                if delta_w <= 0.0:
+                    continue
+                sigma_i = math.sqrt(max(0.0, ewma_asset_var[idx]))
+                spread_cost += active_cost.half_spread_vol_mult * sigma_i * delta_w
+                impact_cost += (
+                    active_cost.impact_vol_mult
+                    * sigma_i
+                    * sqrt_adv_ratios[idx]
+                    * (delta_w ** 1.5)
+                )
+            tx_cost = min(0.99, linear_cost + spread_cost + impact_cost)
+
+    # 2. Realized gross return (including self-financing cash rebate and short borrow) & net.
+    if allow_short:
+        short_gross = sum(-w for w in weights if w < 0.0)
+        borrow_cost = (
+            short_gross * active_cost.short_borrow_bps / (10_000.0 * float(trading_days))
+        )
+        raw_gross_ret = (
+            sum(w * r for w, r in zip(weights, row, strict=True))
+            + cash_w * day_cash_ret
+            - borrow_cost
+        )
+    else:
+        borrow_cost = 0.0
+        raw_gross_ret = (
+            sum(w * r for w, r in zip(weights, row, strict=True))
+            + cash_w * day_cash_ret
+        )
+
+    gross_ret = raw_gross_ret if raw_gross_ret >= _MIN_GROSS_RET else _MIN_GROSS_RET
+    raw_net_ret = (1.0 + gross_ret) * (1.0 - tx_cost) - 1.0
+    net_ret = raw_net_ret if raw_net_ret >= _MIN_GROSS_RET else _MIN_GROSS_RET
+
+    # 3. Self-financing drifted weights & cash entering day t + 1 (sum_i w_d + c_d == 1.0).
+    denom = 1.0 + gross_ret
+    if denom > _MIN_WEALTH and raw_gross_ret >= _MIN_GROSS_RET:
+        next_drifted_w = [w * (1.0 + r) / denom for w, r in zip(weights, row, strict=True)]
+        next_drifted_cash = (
+            (cash_w * (1.0 + day_cash_ret) - borrow_cost) / denom
+            if allow_short
+            else (cash_w * (1.0 + day_cash_ret) / denom)
+        )
+    else:
+        next_drifted_w = [0.0] * n_assets
+        next_drifted_cash = 1.0
+
+    best_idx = (
+        max(range(n_assets), key=lambda i: abs(weights[i]))
+        if allow_short
+        else max(range(n_assets), key=weights.__getitem__)
+    )
+    return (
+        cash_w,
+        turnover,
+        tx_cost,
+        borrow_cost,
+        gross_ret,
+        net_ret,
+        next_drifted_w,
+        next_drifted_cash,
+        best_idx,
+    )
 
 
 def run_portfolio_backtest(
@@ -680,9 +826,14 @@ def run_portfolio_backtest(
 
     One-way turnover on rebalance day ``t >= 1`` is:
         ``0.5 * (sum_i |w_{t, i} - w_drifted_{t-1, i}| + |c_t - c_drifted_{t-1}|)``
-    bounded in ``[0, 1]``. By default, proportional transaction cost is
+    which identically equals ``max(Buys, Sells)`` for both long-only and cash-collateralized
+    long-short portfolios. By default, proportional transaction cost is
     ``turnover * cost_bps / 10_000``; pass a :class:`CostModel` to include causal
-    volatility-scaled half-spread and square-root market impact.
+    volatility-scaled half-spread, square-root market impact, and custom short borrow rate.
+
+    Strategies opting into shorting expose ``supports_short = True`` and
+    ``max_gross_leverage`` (default ``1.0``, 100% cash-collateralized). Long-only strategies
+    (``supports_short = False``) execute with exact v6 floating-point invariance.
 
     When ``execution_lag > 0``, the strategy still selects weights strictly before day ``t``
     returns, but trade execution is delayed by ``execution_lag`` trading days while holding
@@ -712,6 +863,13 @@ def run_portfolio_backtest(
     else:
         active_cost = CostModel(linear_bps=cost_bps)
 
+    allow_short = bool(getattr(strategy, "supports_short", False))
+    max_gross_leverage = float(getattr(strategy, "max_gross_leverage", 1.0))
+    if not math.isfinite(max_gross_leverage) or max_gross_leverage <= 0.0:
+        raise ValueError(
+            f"Strategy {strategy.name!r} has invalid max_gross_leverage={max_gross_leverage!r}."
+        )
+
     n_assets = dataset.n_assets
     cost_rate = active_cost.linear_bps / 10_000.0
     is_linear_cost = active_cost.is_linear_only
@@ -740,6 +898,7 @@ def run_portfolio_backtest(
     net_returns: list[float] = []
     turnovers: list[float] = []
     transaction_costs: list[float] = []
+    borrow_costs: list[float] = []
     cum_gross: list[float] = []
     cum_net: list[float] = []
     chosen_assets: list[int] = []
@@ -757,7 +916,13 @@ def run_portfolio_backtest(
         )
 
         # 1. Decision strictly before observing day t returns (and rf_t).
-        target_weights = _sanitize_weights(strategy.select_weights(), n_assets, strategy.name)
+        target_weights = _sanitize_weights(
+            strategy.select_weights(),
+            n_assets,
+            strategy.name,
+            allow_short=allow_short,
+            max_gross_leverage=max_gross_leverage,
+        )
         if execution_lag == 0:
             weights = target_weights
         else:
@@ -767,55 +932,34 @@ def run_portfolio_backtest(
                 if len(pending_targets) > execution_lag
                 else pending_targets[0]
             )
-        cash_w = max(0.0, 1.0 - sum(weights))
 
-        # 2. One-way turnover and microstructure transaction cost against drifted weights.
-        if drifted_w is None:
-            turnover = 0.0
-            tx_cost = 0.0
-        else:
-            asset_diff = sum(
-                abs(w - dw) for w, dw in zip(weights, drifted_w, strict=True)
-            )
-            turnover = 0.5 * (asset_diff + abs(cash_w - drifted_cash))
-            linear_cost = turnover * cost_rate
-            if is_linear_cost or ewma_asset_var is None:
-                tx_cost = linear_cost
-            else:
-                spread_cost = 0.0
-                impact_cost = 0.0
-                for idx, (w_i, dw_i) in enumerate(zip(weights, drifted_w, strict=True)):
-                    delta_w = abs(w_i - dw_i)
-                    if delta_w <= 0.0:
-                        continue
-                    sigma_i = math.sqrt(max(0.0, ewma_asset_var[idx]))
-                    spread_cost += active_cost.half_spread_vol_mult * sigma_i * delta_w
-                    impact_cost += (
-                        active_cost.impact_vol_mult
-                        * sigma_i
-                        * sqrt_adv_ratios[idx]
-                        * (delta_w ** 1.5)
-                    )
-                tx_cost = min(0.99, linear_cost + spread_cost + impact_cost)
-
-        # 3. Realized gross and net portfolio return.
-        gross_ret = (
-            sum(w * r for w, r in zip(weights, row, strict=True))
-            + cash_w * day_cash_ret
+        # 2-4. Shared self-financing accounting step (turnover, tx, borrow, return, drift).
+        (
+            cash_w,
+            turnover,
+            tx_cost,
+            borrow_cost,
+            gross_ret,
+            net_ret,
+            drifted_w,
+            drifted_cash,
+            best_idx,
+        ) = _advance_portfolio_step(
+            weights=weights,
+            row=row,
+            day_cash_ret=day_cash_ret,
+            drifted_w=drifted_w,
+            drifted_cash=drifted_cash,
+            active_cost=active_cost,
+            cost_rate=cost_rate,
+            is_linear_cost=is_linear_cost,
+            ewma_asset_var=ewma_asset_var,
+            sqrt_adv_ratios=sqrt_adv_ratios,
+            allow_short=allow_short,
         )
-        net_ret = (1.0 + gross_ret) * (1.0 - tx_cost) - 1.0
 
         gross_wealth = max(_MIN_WEALTH, gross_wealth * (1.0 + gross_ret))
         net_wealth = max(_MIN_WEALTH, net_wealth * (1.0 + net_ret))
-
-        # 4. Update drifted weights and causal EWMA volatility entering day t + 1.
-        denom = 1.0 + gross_ret
-        if denom > _MIN_WEALTH:
-            drifted_w = [w * (1.0 + r) / denom for w, r in zip(weights, row, strict=True)]
-            drifted_cash = cash_w * (1.0 + day_cash_ret) / denom
-        else:
-            drifted_w = [0.0] * n_assets
-            drifted_cash = 1.0
 
         if not is_linear_cost:
             if ewma_asset_var is None:
@@ -827,13 +971,13 @@ def run_portfolio_backtest(
                     for v, r in zip(ewma_asset_var, row, strict=True)
                 ]
 
-        best_idx = max(range(n_assets), key=weights.__getitem__)
         weights_history.append(tuple(weights))
         cash_weights.append(cash_w)
         gross_returns.append(gross_ret)
         net_returns.append(net_ret)
         turnovers.append(turnover)
         transaction_costs.append(tx_cost)
+        borrow_costs.append(borrow_cost)
         cum_gross.append(gross_wealth - 1.0)
         cum_net.append(net_wealth - 1.0)
         chosen_assets.append(best_idx)
@@ -861,6 +1005,8 @@ def run_portfolio_backtest(
         risk_free_returns=rf_series,
         is_linear_cost=is_linear_cost,
         execution_lag=execution_lag,
+        borrow_costs=tuple(borrow_costs),
+        allow_short=allow_short,
     )
 
 
