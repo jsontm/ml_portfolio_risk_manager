@@ -6,7 +6,7 @@
     <title>ML Portfolio Risk Manager — Interactive Backtest Explorer &amp; Quant Lab</title>
     <meta
       name="description"
-      content="Interactive strictly causal backtest explorer and Quant Lab comparing 28 classical &amp; modern Online Portfolio Selection, Multi-Scale Dynamic LB-FTRL, Online Risk Parity (Spinu ERC), Ward Online Schur Allocation, Volumetric-Barrier FTRL (2025), Composite Cost LB-FTRL, conformal VaR/CVaR (DtACI), and Fixed-Share AdaHedge strategies with anytime-valid Numeraire E-Processes and e-BH FDR tests."
+      content="Interactive strictly causal backtest explorer and Quant Lab comparing 31 classical &amp; modern Online Portfolio Selection, Multi-Horizon Vol-Scaled TSMOM, BOCPD-Schur, Contextual Meta-Allocator, Multi-Scale Dynamic &amp; Composite-Cost LB-FTRL, Online ERC, Volumetric-Barrier FTRL (2025), DtACI Conformal VaR/CVaR, and Fixed-Share AdaHedge strategies with Numeraire E-Processes, CSCV PBO, and Multi-Regime Shock Scorecards."
     />
     <link
       rel="icon"
@@ -27,16 +27,16 @@
           <p class="eyebrow">
             <span>Online Portfolio Selection</span>
             <span class="eyebrow-sep" aria-hidden="true">/</span>
-            <span>Anytime-Valid Inference &amp; Quant Lab</span>
+            <span>Regime ML, Anytime-Valid Inference &amp; Quant Lab</span>
           </p>
           <h1 class="page-title">ML Portfolio Risk Manager</h1>
           <p class="page-subtitle">
-            Compare 28 zero-lookahead strategies—spanning Multi-Scale Dynamic &amp;
-            Composite-Cost LB-FTRL, Online Risk Parity (Spinu ERC), Ward Online Schur Allocation,
-            Volumetric-Barrier FTRL (2025), Damped ONS &amp; LB-ONS, Maximally Coupled Tsallis-INF,
-            DtACI Conformal VaR/CVaR, and Fixed-Share AdaHedge—across four transaction-cost regimes
-            with Numeraire E-Processes, e-BH / BH FDR, Newey-West HAC, and live Quant Lab stress
-            testing.
+            Compare 31 zero-lookahead strategies—spanning Multi-Horizon Vol-Scaled TSMOM,
+            BOCPD-Schur Changepoint Allocation, Contextual Meta-Learning, Multi-Scale Dynamic &amp;
+            Composite-Cost LB-FTRL, Online Risk Parity (Spinu ERC), Ward Online Schur,
+            Volumetric-Barrier FTRL (2025), DtACI Conformal VaR/CVaR, and Fixed-Share
+            AdaHedge—across four transaction-cost regimes with Numeraire E-Processes, CSCV PBO, and
+            live Quant Lab crisis scorecards.
           </p>
         </div>
 
@@ -225,12 +225,13 @@
           <div class="preset-row">
             <div class="preset-group">
               <span class="preset-label">Presets:</span>
-              <button type="button" class="preset-btn" data-preset="featured">Featured (8)</button>
+              <button type="button" class="preset-btn" data-preset="featured">Featured (10)</button>
               <button type="button" class="preset-btn" data-preset="modern_ops">Modern OPS</button>
               <button type="button" class="preset-btn" data-preset="risk">Risk &amp; Parity</button>
+              <button type="button" class="preset-btn" data-preset="regime">Regime</button>
               <button type="button" class="preset-btn" data-preset="friction">Friction-Aware</button>
               <button type="button" class="preset-btn" data-preset="bandits">Bandits</button>
-              <button type="button" class="preset-btn" data-preset="all">All 28</button>
+              <button type="button" class="preset-btn" data-preset="all">All 31</button>
             </div>
 
             <div
@@ -340,6 +341,17 @@
               >
                 Corr &amp; PBO
               </button>
+              <button
+                type="button"
+                role="tab"
+                id="ql-tab-shocks"
+                class="seg-btn"
+                data-ql-mode="shocks"
+                aria-selected="false"
+                title="Multi-regime crisis scorecard comparing Custom Blend, Equal-Weight, and regime-aware strategies across shock windows"
+              >
+                Shocks
+              </button>
             </div>
 
             <div id="ql-blend-actions" class="ql-actions">
@@ -388,16 +400,36 @@
                   class="seg-btn"
                   data-corr-matrix="all"
                   aria-checked="false"
-                  title="All 28 strategies Ward-clustered overview"
+                  title="All 31 strategies Ward-clustered overview"
                 >
-                  All 28
+                  All 31
                 </button>
               </div>
               <label for="ql-pbo-scope" class="preset-label">PBO Scope:</label>
               <select id="ql-pbo-scope" class="alloc-select ql-select-compact">
-                <option value="all_non_bench" selected>All Non-Bench (27)</option>
+                <option value="all_non_bench" selected>All Non-Bench (30)</option>
                 <option value="active_preset">Active Preset</option>
                 <option value="fully_invested">Fully-Invested OPS</option>
+              </select>
+            </div>
+
+            <div id="ql-shocks-actions" class="ql-actions hidden">
+              <span class="preset-label">Metric:</span>
+              <div class="control-group control-group-compact" role="radiogroup" aria-label="Shock scorecard metric">
+                <button type="button" role="radio" class="seg-btn" data-shock-metric="ret" aria-checked="true">
+                  Net Ret %
+                </button>
+                <button type="button" role="radio" class="seg-btn" data-shock-metric="dd" aria-checked="false">
+                  Max DD %
+                </button>
+                <button type="button" role="radio" class="seg-btn" data-shock-metric="sharpe" aria-checked="false">
+                  Sharpe
+                </button>
+              </div>
+              <label for="ql-shock-scope" class="preset-label">Cohort:</label>
+              <select id="ql-shock-scope" class="alloc-select ql-select-compact">
+                <option value="regime" selected>Regime Suite</option>
+                <option value="preset">Active Preset</option>
               </select>
             </div>
           </div>

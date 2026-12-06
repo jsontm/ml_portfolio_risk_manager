@@ -30,6 +30,7 @@ FAMILY_COLORS: dict[str, str] = {
     "Simplex OCO": "#2563eb",
     "Modern OPS": "#ea580c",
     "Risk Parity": "#0891b2",
+    "Trend & Regime": "#0284c7",
     "Meta-Allocator": "#9333ea",
     "FTRL Predictor": "#7c3aed",
     "Friction-Aware": "#e11d48",
@@ -40,22 +41,29 @@ FAMILY_COLORS: dict[str, str] = {
 
 FRONTIER_PRIORITY_STRATEGIES: tuple[str, ...] = (
     "composite_lb_ftrl",
-    "dynamic_lb_ftrl",
+    "tsmom_vol_scaled",
+    "bocpd_schur",
+    "contextual_meta",
     "online_schur",
-    "online_erc",
     "vb_ftrl",
+    "dynamic_lb_ftrl",
+    "online_erc",
     "aci_cvar_eg",
     "fixed_share_adahedge",
     "equal_weight",
     "risk_managed_eg",
     "log_barrier_ftrl",
-    "lb_ons",
+    "damped_ons",
     "aci_risk_eg",
     "turnover_reg_ftrl_opg",
-    "ftrl_opg",
     "ftl_simplex_bcrp",
     "epsilon_greedy_0.1",
-    "tsallis_inf_bandit",
+)
+
+MODERN_CRISIS_BANDS: tuple[tuple[str, datetime, datetime, str], ...] = (
+    ("2008 GFC", datetime(2008, 9, 1), datetime(2009, 3, 31), "#ef4444"),
+    ("2020 COVID", datetime(2020, 2, 19), datetime(2020, 6, 30), "#f97316"),
+    ("2022 Rates", datetime(2022, 1, 3), datetime(2022, 12, 30), "#8b5cf6"),
 )
 
 
@@ -114,6 +122,10 @@ def _load_summary(input_dir: Path) -> dict[str, Any]:
         return data
 
 
+def _is_etf_dataset(ds_key: str, base_title: str) -> bool:
+    return ds_key == "modern_regimes" or "etf" in ds_key.lower() or "etf" in base_title.lower()
+
+
 def resolve_datasets(
     summary: dict[str, Any],
     datasets: Sequence[str] | None = None,
@@ -143,14 +155,117 @@ def resolve_datasets(
         base_title = str(meta_cfg.get("title", ds_key.replace("_", " ").title()))
         n_tickers = len(ds_meta.get("tickers", []))
         n_periods = int(ds_meta.get("n_periods", 0))
+        asset_noun = "ETFs" if _is_etf_dataset(ds_key, base_title) else "stocks"
         subtitle_bits = []
         if n_tickers > 0:
-            subtitle_bits.append(f"{n_tickers} stocks")
+            subtitle_bits.append(f"{n_tickers} {asset_noun}")
         if n_periods > 0:
             subtitle_bits.append(f"{n_periods}d")
-        suffix = f" ({', '.join(subtitle_bits)})" if subtitle_bits else ""
-        resolved.append((ds_key, f"{base_title}{suffix}"))
+        if subtitle_bits:
+            extra = ", ".join(subtitle_bits)
+            if base_title.endswith(")") and "(" in base_title:
+                title_str = f"{base_title[:-1]} · {extra})"
+            else:
+                title_str = f"{base_title} ({extra})"
+        else:
+            title_str = base_title
+        resolved.append((ds_key, title_str))
     return resolved
+
+
+def _use_hero_20y_layout(ds_list: Sequence[tuple[str, str]]) -> bool:
+    return len(ds_list) == 4 and any(k == "modern_regimes" for k, _ in ds_list)
+
+
+def _create_regime_figure_axes(
+    plt: Any,
+    ds_list: Sequence[tuple[str, str]],
+    *,
+    dpi: int,
+    row_height: float = 5.9,
+    hero_figsize: tuple[float, float] = (15.5, 9.4),
+    sharey: bool = False,
+) -> tuple[Any, list[Any], list[tuple[str, str]], bool]:
+    """Create either the 20-year GridSpec(2, 3) hero layout or a 1 x N row layout."""
+    if _use_hero_20y_layout(ds_list):
+        hero_pair = next(item for item in ds_list if item[0] == "modern_regimes")
+        bottom_pairs = [item for item in ds_list if item[0] != "modern_regimes"]
+        ordered = [hero_pair, *bottom_pairs]
+        fig = plt.figure(figsize=hero_figsize, dpi=dpi)
+        gs = fig.add_gridspec(2, 3, height_ratios=[1.16, 1.0], hspace=0.32, wspace=0.20)
+        ax_hero = fig.add_subplot(gs[0, :])
+        axes = [ax_hero]
+        for col in range(3):
+            if sharey:
+                axes.append(fig.add_subplot(gs[1, col], sharey=ax_hero))
+            else:
+                axes.append(fig.add_subplot(gs[1, col]))
+        return fig, axes, ordered, True
+
+    n_ds = len(ds_list)
+    fig, axes_raw = plt.subplots(
+        1,
+        n_ds,
+        figsize=(6.0 * n_ds, row_height),
+        dpi=dpi,
+        sharey=sharey,
+        squeeze=False,
+    )
+    return fig, list(axes_raw[0]), list(ds_list), False
+
+
+def _configure_date_axis(
+    ax: Any,
+    dates: Sequence[datetime],
+    mdates: Any,
+    *,
+    target_ticks: int = 6,
+) -> None:
+    if dates and len(dates) >= 2:
+        span_years = max(0.5, (dates[-1] - dates[0]).days / 365.25)
+        base = max(1, round(span_years / float(max(2, target_ticks))))
+    else:
+        base = 1
+    ax.xaxis.set_major_locator(mdates.YearLocator(base=base))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+
+
+def _shade_modern_regimes_crises(
+    ax: Any,
+    dates: Sequence[datetime],
+    *,
+    label_y: float = 0.965,
+) -> None:
+    if not dates:
+        return
+    d_min, d_max = dates[0], dates[-1]
+    xaxis_trans = ax.get_xaxis_transform()
+    for label, start_dt, end_dt, color in MODERN_CRISIS_BANDS:
+        if end_dt < d_min or start_dt > d_max:
+            continue
+        clipped_start = max(start_dt, d_min)
+        clipped_end = min(end_dt, d_max)
+        ax.axvspan(clipped_start, clipped_end, color=color, alpha=0.085, zorder=0)
+        mid_dt = clipped_start + (clipped_end - clipped_start) / 2
+        ax.text(
+            mid_dt,
+            label_y,
+            label,
+            transform=xaxis_trans,
+            ha="center",
+            va="top",
+            fontsize=7.6,
+            fontweight="bold",
+            color=color,
+            bbox={
+                "boxstyle": "round,pad=0.18",
+                "facecolor": "#ffffff",
+                "edgecolor": color,
+                "linewidth": 0.7,
+                "alpha": 0.88,
+            },
+            zorder=6,
+        )
 
 
 def _strategy_label(name: str, *, short: bool = False) -> str:
@@ -357,23 +472,27 @@ def plot_cumulative_returns(
     _, plt, mdates, mtick = _import_matplotlib()
     _setup_style(plt)
 
-    ds_list = resolve_datasets(summary, datasets)
-    n_ds = len(ds_list)
-    fig, axes_raw = plt.subplots(1, n_ds, figsize=(6.0 * n_ds, 5.9), dpi=dpi, squeeze=False)
-    axes = list(axes_raw[0])
+    raw_ds_list = resolve_datasets(summary, datasets)
+    fig, axes, ds_list, is_hero = _create_regime_figure_axes(
+        plt,
+        raw_ds_list,
+        dpi=dpi,
+        row_height=5.9,
+        hero_figsize=(15.5, 9.4),
+    )
 
     candidate_featured: list[tuple[str, str, str, float, float]] = [
-        ("equal_weight", "#1e293b", "--", 2.2, 0.95),
-        ("composite_lb_ftrl", "#be123c", "-", 2.35, 0.98),
-        ("dynamic_lb_ftrl", "#db2777", "-.", 2.15, 0.96),
+        ("equal_weight", "#1e293b", "--", 2.15, 0.95),
+        ("composite_lb_ftrl", "#be123c", "-", 2.25, 0.96),
         ("vb_ftrl", "#4f46e5", "-", 2.15, 0.95),
-        ("online_schur", "#b45309", "-", 2.2, 0.96),
-        ("online_erc", "#0891b2", "-", 2.05, 0.92),
-        ("fixed_share_adahedge", "#7e22ce", "-", 2.05, 0.94),
-        ("exponentiated_gradient", "#2563eb", "-", 1.9, 0.88),
-        ("risk_managed_eg", "#059669", "-", 2.0, 0.92),
-        ("aci_cvar_eg", "#0d9488", "-", 2.25, 0.98),
-        ("tsallis_inf_bandit", "#dc2626", ":", 1.65, 0.84),
+        ("online_schur", "#b45309", "-", 2.15, 0.96),
+        ("tsmom_vol_scaled", "#0284c7", "-", 2.25, 0.98),
+        ("bocpd_schur", "#0ea5e9", "-.", 2.1, 0.95),
+        ("contextual_meta", "#a855f7", "-", 2.15, 0.96),
+        ("fixed_share_adahedge", "#7e22ce", ":", 1.95, 0.90),
+        ("online_erc", "#0891b2", "-", 1.9, 0.90),
+        ("aci_cvar_eg", "#0d9488", "-", 2.15, 0.96),
+        ("risk_managed_eg", "#059669", "-", 1.85, 0.88),
     ]
 
     for ax_idx, (ax, (ds_key, ds_title)) in enumerate(zip(axes, ds_list, strict=True)):
@@ -396,6 +515,9 @@ def plot_cumulative_returns(
                 alpha=alpha,
             )
 
+        if ds_key == "modern_regimes":
+            _shade_modern_regimes_crises(ax, dates, label_y=0.965)
+
         ax.axhline(0.0, color="#64748b", linewidth=0.9, linestyle="-", alpha=0.6)
         ax.axhline(
             mc_med,
@@ -410,6 +532,10 @@ def plot_cumulative_returns(
                 mc_x = dates[int(len(dates) * 0.97)]
                 mc_ha = "right"
                 mc_dy = -14
+            elif ds_key == "modern_regimes":
+                mc_x = dates[int(len(dates) * 0.015)]
+                mc_ha = "left"
+                mc_dy = 7
             else:
                 mc_x = dates[int(len(dates) * 0.03)]
                 mc_ha = "left"
@@ -432,10 +558,15 @@ def plot_cumulative_returns(
             )
 
         ax.set_title(ds_title, pad=10)
-        ax.set_ylabel("Cumulative Net Return (%)" if ax_idx == 0 else "")
+        needs_ylabel = ax_idx == 0 or (is_hero and ax_idx == 1)
+        ax.set_ylabel("Cumulative Net Return (%)" if needs_ylabel else "")
         ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
-        ax.xaxis.set_major_locator(mdates.YearLocator())
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+        _configure_date_axis(
+            ax,
+            dates,
+            mdates,
+            target_ticks=10 if (is_hero and ax_idx == 0) else 5,
+        )
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
@@ -459,7 +590,10 @@ def plot_cumulative_returns(
         color="#0f172a",
         y=0.98,
     )
-    fig.tight_layout(rect=(0.0, 0.13, 1.0, 0.93))
+    if is_hero:
+        fig.subplots_adjust(left=0.06, right=0.985, top=0.92, bottom=0.105)
+    else:
+        fig.tight_layout(rect=(0.0, 0.13, 1.0, 0.93))
     out = output_dir / "cumulative_returns_comparison.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
@@ -477,22 +611,26 @@ def plot_drawdowns(
     _, plt, mdates, mtick = _import_matplotlib()
     _setup_style(plt)
 
-    ds_list = resolve_datasets(summary, datasets)
-    n_ds = len(ds_list)
-    fig, axes_raw = plt.subplots(
-        1, n_ds, figsize=(6.0 * n_ds, 5.5), dpi=dpi, sharey=True, squeeze=False
+    raw_ds_list = resolve_datasets(summary, datasets)
+    fig, axes, ds_list, is_hero = _create_regime_figure_axes(
+        plt,
+        raw_ds_list,
+        dpi=dpi,
+        row_height=5.5,
+        hero_figsize=(15.5, 9.4),
+        sharey=True,
     )
-    axes = list(axes_raw[0])
 
     dd_candidates: list[tuple[str, str, str, float]] = [
         ("equal_weight", "#1e293b", "--", 2.0),
-        ("composite_lb_ftrl", "#be123c", "-", 1.65),
-        ("online_schur", "#b45309", "-", 2.05),
-        ("online_erc", "#0891b2", "-.", 1.95),
-        ("fixed_share_adahedge", "#7e22ce", "-", 1.85),
-        ("risk_managed_eg", "#059669", "-", 2.15),
-        ("aci_cvar_eg", "#0d9488", "-", 2.35),
-        ("epsilon_greedy_0.1", "#dc2626", ":", 1.5),
+        ("composite_lb_ftrl", "#be123c", "-", 1.6),
+        ("online_schur", "#b45309", "-", 2.0),
+        ("tsmom_vol_scaled", "#0284c7", "-", 2.3),
+        ("bocpd_schur", "#0ea5e9", "-.", 2.05),
+        ("contextual_meta", "#a855f7", "-", 1.95),
+        ("fixed_share_adahedge", "#7e22ce", ":", 1.8),
+        ("risk_managed_eg", "#059669", "-", 2.0),
+        ("aci_cvar_eg", "#0d9488", "-", 2.2),
     ]
 
     min_dd_seen = -50.0
@@ -500,6 +638,7 @@ def plot_drawdowns(
         strat_metrics = {
             str(s["strategy_name"]): s for s in summary["datasets"][ds_key]["strategies"]
         }
+        dates: list[datetime] = []
         for strat, color, ls, lw in dd_candidates:
             if strat not in strat_metrics:
                 continue
@@ -516,52 +655,53 @@ def plot_drawdowns(
                 linewidth=lw,
                 alpha=0.92,
             )
-            if strat == "aci_cvar_eg" or (
-                strat == "aci_risk_eg" and "aci_cvar_eg" not in strat_metrics
+            if strat == "tsmom_vol_scaled" or (
+                strat == "aci_cvar_eg" and "tsmom_vol_scaled" not in strat_metrics
             ) or (
                 strat == "risk_managed_eg"
+                and "tsmom_vol_scaled" not in strat_metrics
                 and "aci_cvar_eg" not in strat_metrics
-                and "aci_risk_eg" not in strat_metrics
             ):
                 ax.fill_between(dates, dd, 0.0, color=color, alpha=0.14)
+
+        if ds_key == "modern_regimes":
+            _shade_modern_regimes_crises(ax, dates, label_y=0.96)
 
         ax.axhline(
             -15.0,
             color="#0f766e",
             linewidth=1.15,
             linestyle=":",
-            label=(
-                "DD Brake Trigger (-15%)"
-                if ax_idx == 0
-                else "_nolegend_"
-            ),
+            label=("DD Brake Trigger (-15%)" if ax_idx == 0 else "_nolegend_"),
         )
 
         lines = ["Max Drawdown"]
         for key, disp in (
-            ("aci_cvar_eg", "ACI-CVaR EG "),
-            ("risk_managed_eg", "Risk-Mgd EG "),
+            ("tsmom_vol_scaled", "TSMOM (Vol) "),
+            ("bocpd_schur", "BOCPD-Schur "),
             ("online_schur", "Online Schur"),
-            ("online_erc", "Online ERC  "),
-            ("fixed_share_adahedge", "FS-AdaHedge "),
+            ("contextual_meta", "Context Meta"),
+            ("aci_cvar_eg", "ACI-CVaR EG "),
             ("equal_weight", "Equal-Weight"),
-            ("epsilon_greedy_0.1", "Eps-Greedy  "),
+            ("composite_lb_ftrl", "Comp LB-FTRL"),
         ):
             if key in strat_metrics:
                 mdd = float(strat_metrics[key]["max_drawdown"]) * 100.0
                 lines.append(f"• {disp}: -{mdd:4.1f}%")
+        box_x = 0.985 if ds_key == "modern_regimes" else 0.03
+        box_ha = "right" if ds_key == "modern_regimes" else "left"
         ax.text(
-            0.03,
+            box_x,
             0.05,
             "\n".join(lines),
             transform=ax.transAxes,
-            fontsize=8.1,
+            fontsize=7.8,
             va="bottom",
-            ha="left",
+            ha=box_ha,
             family="DejaVu Sans Mono",
             color="#0f172a",
             bbox={
-                "boxstyle": "round,pad=0.4",
+                "boxstyle": "round,pad=0.38",
                 "facecolor": "#f8fafc",
                 "edgecolor": "#cbd5e1",
                 "alpha": 0.94,
@@ -569,10 +709,17 @@ def plot_drawdowns(
         )
 
         ax.set_title(ds_title, pad=10)
-        ax.set_ylabel("Underwater Drawdown (%)" if ax_idx == 0 else "")
+        needs_ylabel = ax_idx == 0 or (is_hero and ax_idx == 1)
+        ax.set_ylabel("Underwater Drawdown (%)" if needs_ylabel else "")
+        if is_hero and ax_idx in (2, 3):
+            ax.tick_params(labelleft=False)
         ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
-        ax.xaxis.set_major_locator(mdates.YearLocator())
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+        _configure_date_axis(
+            ax,
+            dates,
+            mdates,
+            target_ticks=10 if (is_hero and ax_idx == 0) else 5,
+        )
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
@@ -585,18 +732,21 @@ def plot_drawdowns(
         handles,
         labels,
         loc="lower center",
-        ncol=min(4, len(labels)),
+        ncol=min(5, len(labels)),
         bbox_to_anchor=(0.5, 0.01),
-        columnspacing=1.5,
+        columnspacing=1.4,
     )
     fig.suptitle(
-        "Underwater Drawdown Curves: Conformal Tail-Risk (DtACI) vs. Vol+DD Risk Overlay",
+        "Underwater Drawdown Curves: TSMOM, BOCPD-Schur & Conformal Tail-Risk Controls",
         fontsize=13.8,
         fontweight="bold",
         color="#0f172a",
         y=0.98,
     )
-    fig.tight_layout(rect=(0.0, 0.12, 1.0, 0.93))
+    if is_hero:
+        fig.subplots_adjust(left=0.06, right=0.985, top=0.92, bottom=0.105)
+    else:
+        fig.tight_layout(rect=(0.0, 0.12, 1.0, 0.93))
     out = output_dir / "drawdown_and_risk_controls.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
@@ -613,10 +763,14 @@ def plot_risk_return_frontier(
     _, plt, _, mtick = _import_matplotlib()
     _setup_style(plt)
 
-    ds_list = resolve_datasets(summary, datasets)
-    n_ds = len(ds_list)
-    fig, axes_raw = plt.subplots(1, n_ds, figsize=(6.2 * n_ds, 6.2), dpi=dpi, squeeze=False)
-    axes = list(axes_raw[0])
+    raw_ds_list = resolve_datasets(summary, datasets)
+    fig, axes, ds_list, is_hero = _create_regime_figure_axes(
+        plt,
+        raw_ds_list,
+        dpi=dpi,
+        row_height=6.2,
+        hero_figsize=(15.5, 9.6),
+    )
 
     families_present: list[str] = []
     max_strats = 0
@@ -627,8 +781,8 @@ def plot_risk_return_frontier(
         vols = [float(s["annualized_volatility"]) * 100.0 for s in strats]
         cagrs = [float(s["cagr"]) * 100.0 for s in strats]
 
-        x_pad = max(3.5, (max(vols) - min(vols)) * 0.16)
-        y_pad = max(5.5, (max(cagrs) - min(cagrs)) * 0.16)
+        x_pad = max(1.8, (max(vols) - min(vols)) * 0.16)
+        y_pad = max(1.8, (max(cagrs) - min(cagrs)) * 0.22)
         x_min, x_max = max(0.0, min(vols) - x_pad), max(vols) + x_pad
         y_min, y_max = min(cagrs) - y_pad, max(cagrs) + y_pad
 
@@ -638,12 +792,12 @@ def plot_risk_return_frontier(
             if any(y_min <= y <= y_max for y in y_ray):
                 ax.plot(x_grid, y_ray, color="#cbd5e1", linestyle="--", linewidth=0.9, zorder=1)
                 idx_label = int(len(x_grid) * (0.48 if ds_key == "big" else 0.62))
-                if y_min + 1.5 <= y_ray[idx_label] <= y_max - 1.8:
+                if y_min + 0.8 <= y_ray[idx_label] <= y_max - 1.0:
                     ax.text(
                         x_grid[idx_label],
-                        y_ray[idx_label] + 0.5,
-                        f"SR={sr:.1f}",
-                        fontsize=7.4,
+                        y_ray[idx_label] + (y_max - y_min) * 0.015,
+                        f"CAGR/Vol={sr:.1f}",
+                        fontsize=7.2,
                         color="#94a3b8",
                         ha="center",
                     )
@@ -651,16 +805,22 @@ def plot_risk_return_frontier(
         ax.axhline(0.0, color="#94a3b8", linewidth=0.9, zorder=1)
         if x_min <= 15.0 <= x_max:
             ax.axvline(15.0, color="#10b981", linewidth=1.1, linestyle=":", alpha=0.8, zorder=1)
-            vol_lbl_y = y_min + 1.2 if ds_key == "big" else y_max - 1.0
-            vol_lbl_va = "bottom" if ds_key == "big" else "top"
+            vol_lbl_y = (
+                y_min + (y_max - y_min) * 0.04
+                if ds_key in ("big", "modern_regimes")
+                else y_max - (y_max - y_min) * 0.04
+            )
+            vol_lbl_va = "bottom" if ds_key in ("big", "modern_regimes") else "top"
             ax.text(
-                15.3,
+                15.0 + (x_max - x_min) * 0.012,
                 vol_lbl_y,
                 "15% Vol Target",
-                fontsize=7.4,
+                fontsize=7.2,
                 color="#059669",
+                alpha=0.72,
                 rotation=90,
                 va=vol_lbl_va,
+                zorder=1,
             )
 
         by_name: dict[str, tuple[float, float]] = {}
@@ -690,8 +850,13 @@ def plot_risk_return_frontier(
             )
 
         # Build prioritized label list and auto-place with collision avoidance
+        priority_slice = (
+            FRONTIER_PRIORITY_STRATEGIES[:11]
+            if (is_hero and ax_idx > 0)
+            else FRONTIER_PRIORITY_STRATEGIES
+        )
         targets: list[tuple[str, str, float, float]] = []
-        for strat_id in FRONTIER_PRIORITY_STRATEGIES:
+        for strat_id in priority_slice:
             if strat_id in by_name:
                 vx, cy = by_name[strat_id]
                 targets.append((strat_id, _strategy_label(strat_id, short=True), vx, cy))
@@ -701,8 +866,8 @@ def plot_risk_return_frontier(
             all_pts,
             x_bounds=(x_min, x_max),
             y_bounds=(y_min, y_max),
-            panel_width_pts=350.0,
-            panel_height_pts=290.0,
+            panel_width_pts=760.0 if (is_hero and ax_idx == 0) else 320.0,
+            panel_height_pts=265.0 if is_hero else 290.0,
         )
 
         for strat_id, (lbl, offset, ha) in placements.items():
@@ -714,14 +879,14 @@ def plot_risk_return_frontier(
                 textcoords="offset points",
                 ha=ha,
                 va="center",
-                fontsize=7.7,
+                fontsize=7.6,
                 fontweight="bold",
                 color="#1e293b",
                 bbox={
                     "boxstyle": "round,pad=0.14",
                     "facecolor": "#ffffff",
                     "edgecolor": "none",
-                    "alpha": 0.78,
+                    "alpha": 0.84,
                 },
                 arrowprops={"arrowstyle": "-", "color": "#94a3b8", "lw": 0.75},
                 zorder=5,
@@ -731,7 +896,8 @@ def plot_risk_return_frontier(
         ax.set_ylim(y_min, y_max)
         ax.set_title(ds_title, pad=10)
         ax.set_xlabel("Annualized Volatility (%)")
-        ax.set_ylabel("CAGR (%)" if ax_idx == 0 else "")
+        needs_ylabel = ax_idx == 0 or (is_hero and ax_idx == 1)
+        ax.set_ylabel("CAGR (%)" if needs_ylabel else "")
         ax.xaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
         ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
         ax.spines["top"].set_visible(False)
@@ -753,8 +919,8 @@ def plot_risk_return_frontier(
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        ncol=min(5, len(legend_handles)),
-        bbox_to_anchor=(0.5, 0.012),
+        ncol=min(6, len(legend_handles)),
+        bbox_to_anchor=(0.5, 0.01),
         title="Strategy Family (marker area proportional to Max Drawdown)",
         title_fontsize=8.6,
     )
@@ -767,7 +933,10 @@ def plot_risk_return_frontier(
         color="#0f172a",
         y=0.98,
     )
-    fig.tight_layout(rect=(0.0, 0.14, 1.0, 0.93))
+    if is_hero:
+        fig.subplots_adjust(left=0.06, right=0.985, top=0.92, bottom=0.125)
+    else:
+        fig.tight_layout(rect=(0.0, 0.14, 1.0, 0.93))
     out = output_dir / "risk_return_frontier.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
@@ -785,18 +954,23 @@ def plot_metrics_and_turnover_breakdown(
     _, plt, _, mtick = _import_matplotlib()
     _setup_style(plt)
 
-    ds_list = resolve_datasets(summary, datasets)
+    raw_ds_list = resolve_datasets(summary, datasets)
+    if _use_hero_20y_layout(raw_ds_list):
+        hero_pair = next(item for item in raw_ds_list if item[0] == "modern_regimes")
+        ds_list = [hero_pair, *[item for item in raw_ds_list if item[0] != "modern_regimes"]]
+    else:
+        ds_list = raw_ds_list
     n_ds = len(ds_list)
     first_ds_key = ds_list[0][0]
     strategy_order = [
         str(s["strategy_name"]) for s in summary["datasets"][first_ds_key]["strategies"]
     ]
     n_strats = len(strategy_order)
-    fig_height = max(10.6, 5.4 + 0.36 * n_strats)
+    fig_height = max(11.4, 5.6 + 0.36 * n_strats)
 
-    fig = plt.figure(figsize=(max(16.0, 6.0 * n_ds), fig_height), dpi=dpi)
+    fig = plt.figure(figsize=(max(16.5, 5.2 * n_ds), fig_height), dpi=dpi)
     n_cols = n_ds * 2
-    gs = fig.add_gridspec(2, n_cols, height_ratios=[1.25, 1.0], hspace=0.34, wspace=0.38)
+    gs = fig.add_gridspec(2, n_cols, height_ratios=[1.35, 1.0], hspace=0.28, wspace=0.34)
 
     top_axes = [fig.add_subplot(gs[0, 2 * i : 2 * i + 2]) for i in range(n_ds)]
     y_pos = list(range(n_strats))
@@ -820,7 +994,7 @@ def plot_metrics_and_turnover_breakdown(
                 f"{val:.2f}",
                 va="center",
                 ha=ha,
-                fontsize=7.3,
+                fontsize=7.2,
                 color="#1e293b",
                 bbox={
                     "boxstyle": "round,pad=0.06",
@@ -834,35 +1008,45 @@ def plot_metrics_and_turnover_breakdown(
         if ax_idx == 0:
             ax.set_yticklabels(
                 [_strategy_label(n, short=True) for n in strategy_order],
-                fontsize=8.1,
+                fontsize=8.0,
             )
         else:
             ax.set_yticklabels([])
         ax.invert_yaxis()
         x_lo = min(-0.65, min(sharpes) - 0.24) if min(sharpes) < 0 else 0.0
-        x_hi = max(sharpes) + 0.28
+        x_hi = max(sharpes) + 0.30
         ax.set_xlim(x_lo, x_hi)
         ax.set_xlabel("Sharpe Ratio (Net)")
         neff = summary["datasets"][ds_key]["strategies"][0].get("effective_trials")
         neff_str = f" (N_eff={float(neff):.2f})" if neff is not None else ""
-        ax.set_title(f"Net Sharpe — {ds_key.replace('_', ' ').title()}{neff_str}", pad=8)
+        panel_label = str(
+            DATASET_METADATA.get(ds_key, {}).get("short_label", ds_key.replace("_", " ").title())
+        )
+        ax.set_title(f"Net Sharpe — {panel_label}{neff_str}", pad=8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
     # Bottom-left: Transaction-cost drag & daily turnover on primary universe
     half_col = max(1, n_cols // 2)
     ax_cost = fig.add_subplot(gs[1, 0:half_col])
-    cost_ds_key = "big" if "big" in summary["datasets"] else ds_list[-1][0]
+    if "modern_regimes" in summary["datasets"] and any(k == "modern_regimes" for k, _ in ds_list):
+        cost_ds_key = "modern_regimes"
+    elif "big" in summary["datasets"] and any(k == "big" for k, _ in ds_list):
+        cost_ds_key = "big"
+    else:
+        cost_ds_key = ds_list[-1][0]
     cost_strats = summary["datasets"][cost_ds_key]["strategies"]
     cost_sorted = sorted(cost_strats, key=lambda s: float(s["total_cost_drag"]), reverse=True)
-    # Show top 12 highest-drag/friction-relevant strategies when > 14 to keep bars super legible
+    # Show top highest-drag + key featured/v6 strategies to keep bars legible
     if len(cost_sorted) > 14:
-        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:8]]
+        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:6]]
         for must_have in (
-            "composite_lb_ftrl",
-            "dynamic_lb_ftrl",
+            "tsmom_vol_scaled",
+            "bocpd_schur",
+            "contextual_meta",
             "online_schur",
-            "online_erc",
+            "composite_lb_ftrl",
+            "vb_ftrl",
             "aci_cvar_eg",
             "equal_weight",
         ):
@@ -897,39 +1081,46 @@ def plot_metrics_and_turnover_breakdown(
     )
     ax_cost.axvline(0.0, color="#64748b", linewidth=0.9)
 
+    min_bar = min(min(net_pct), min(gross_pct), 0.0)
+    max_bar = max(max(gross_pct), max(net_pct), 0.0)
+    bar_span = max(80.0, max_bar - min_bar)
+
     for idx, (g_val, n_val, t_val) in enumerate(zip(gross_pct, net_pct, turn_pct, strict=True)):
         drag = g_val - n_val
-        x_anchor = max(g_val, n_val, 0.0) + 2.0
+        x_anchor = max(g_val, n_val, 0.0) + bar_span * 0.015
         ax_cost.text(
             x_anchor,
             idx,
             f"drag: -{drag:.1f}pp | turn: {t_val:.2f}%/d",
             va="center",
             ha="left",
-            fontsize=7.5,
+            fontsize=7.4,
             color="#334155",
         )
 
     ax_cost.set_yticks(y_c)
-    ax_cost.set_yticklabels(names_cost, fontsize=8.1)
+    ax_cost.set_yticklabels(names_cost, fontsize=8.0)
     ax_cost.invert_yaxis()
-    min_bar = min(min(net_pct), min(gross_pct), 0.0)
-    max_bar = max(max(gross_pct), max(net_pct), 0.0)
-    ax_cost.set_xlim(min_bar - 10.0, max_bar + 68.0)
+    ax_cost.set_xlim(min_bar - max(8.0, bar_span * 0.04), max_bar + max(68.0, bar_span * 0.44))
     ax_cost.xaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
     ax_cost.set_xlabel("Cumulative Return (%) — Sorted by Cost Drag")
+    cost_ds_label = str(
+        DATASET_METADATA.get(cost_ds_key, {}).get(
+            "short_label", cost_ds_key.replace("_", " ").title()
+        )
+    )
     ax_cost.set_title(
-        f"Transaction-Cost Drag & Daily Turnover ({cost_ds_key.title()}, {cost_bps:g} bps)",
+        f"Transaction-Cost Drag & Daily Turnover ({cost_ds_label}, {cost_bps:g} bps)",
         pad=10,
     )
-    ax_cost.legend(loc="lower left" if min_bar < -25.0 else "upper right", fontsize=8.0)
+    ax_cost.legend(loc="lower right", fontsize=8.0)
     ax_cost.spines["top"].set_visible(False)
     ax_cost.spines["right"].set_visible(False)
 
     # Bottom-right: Epsilon-Greedy exploration sensitivity
     ax_eps = fig.add_subplot(gs[1, half_col:n_cols])
-    ds_palette = ("#2563eb", "#dc2626", "#059669", "#9333ea", "#ea580c")
-    ds_markers = ("o", "s", "^", "D", "v")
+    ds_palette = ("#0284c7", "#2563eb", "#dc2626", "#059669", "#9333ea")
+    ds_markers = ("D", "o", "s", "^", "v")
     eps_min_y = 0.0
     eps_max_y = 20.0
     eps_ticks: list[float] = []
@@ -951,14 +1142,15 @@ def plot_metrics_and_turnover_breakdown(
         eps_max_y = max(eps_max_y, max(finals), ew_final)
         color = ds_palette[idx % len(ds_palette)]
         marker = ds_markers[idx % len(ds_markers)]
+        ds_short = str(DATASET_METADATA.get(ds_key, {}).get("short_label", ds_key))
         ax_eps.plot(
             epsilons,
             finals,
             marker=marker,
-            markersize=7.2,
+            markersize=7.0,
             linewidth=2.1,
             color=color,
-            label=f"Eps-Greedy ({ds_key})",
+            label=f"Eps-Greedy ({ds_short})",
         )
         ax_eps.axhline(
             ew_final,
@@ -966,21 +1158,46 @@ def plot_metrics_and_turnover_breakdown(
             linestyle=":",
             linewidth=1.15,
             alpha=0.75,
-            label=f"EW ({ds_key}: {ew_final:+.1f}%)",
+            label=f"EW ({ds_short}: {ew_final:+.0f}%)",
         )
         for e_val, f_val in zip(epsilons, finals, strict=True):
-            dy = -13 if (idx % 2 == 1 and f_val < -45.0) else 8
-            if ds_key == "increasing" and abs(e_val - 0.4) < 1e-6:
-                dy = -13
-            elif ds_key == "big" and abs(e_val - 0.5) < 1e-6:
-                dy = -14
+            dx = 0
+            dy = 8
+            if ds_key == "modern_regimes":
+                if abs(e_val - 0.1) < 1e-6:
+                    dx, dy = -12, -13
+                elif abs(e_val - 0.2) < 1e-6 or abs(e_val - 0.3) < 1e-6:
+                    dx, dy = 0, -14
+                elif abs(e_val - 0.4) < 1e-6:
+                    dx, dy = -14, -14
+                elif abs(e_val - 0.5) < 1e-6:
+                    dx, dy = 0, -15
+            elif ds_key == "mixed":
+                if abs(e_val - 0.1) < 1e-6 or abs(e_val - 0.2) < 1e-6:
+                    dx, dy = 0, -13
+                elif abs(e_val - 0.3) < 1e-6:
+                    dx, dy = 0, 9
+                elif abs(e_val - 0.4) < 1e-6:
+                    dx, dy = 16, -12
+                elif abs(e_val - 0.5) < 1e-6:
+                    dx, dy = -16, 4
+            elif ds_key == "increasing":
+                if abs(e_val - 0.4) < 1e-6:
+                    dx, dy = 0, 9
+            elif ds_key == "big":
+                if abs(e_val - 0.1) < 1e-6:
+                    dx, dy = 12, 8
+                elif abs(e_val - 0.2) < 1e-6:
+                    dx, dy = 0, -13
+                elif abs(e_val - 0.5) < 1e-6:
+                    dx, dy = 0, 9
             ax_eps.annotate(
                 f"{f_val:+.0f}%",
                 xy=(e_val, f_val),
-                xytext=(0, dy),
+                xytext=(dx, dy),
                 textcoords="offset points",
                 ha="center",
-                fontsize=7.6,
+                fontsize=7.3,
                 color=color,
                 fontweight="bold",
             )
@@ -988,7 +1205,8 @@ def plot_metrics_and_turnover_breakdown(
     ax_eps.axhline(0.0, color="#64748b", linewidth=0.9, alpha=0.6)
     if eps_ticks:
         ax_eps.set_xticks(eps_ticks)
-    ax_eps.set_ylim(eps_min_y - 24.0, eps_max_y + 42.0)
+    eps_span = max(80.0, eps_max_y - eps_min_y)
+    ax_eps.set_ylim(eps_min_y - max(24.0, eps_span * 0.12), eps_max_y + max(42.0, eps_span * 0.24))
     ax_eps.set_xlabel("Exploration Rate (epsilon)")
     ax_eps.set_ylabel("Net Cumulative Return (%)")
     ax_eps.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
@@ -996,7 +1214,7 @@ def plot_metrics_and_turnover_breakdown(
         f"Epsilon-Greedy Exploration Sensitivity vs. Equal-Weight ({cost_bps:g} bps Cost)",
         pad=10,
     )
-    ax_eps.legend(loc="upper right", fontsize=7.6, ncol=2)
+    ax_eps.legend(loc="upper right", fontsize=7.2, ncol=2)
     ax_eps.spines["top"].set_visible(False)
     ax_eps.spines["right"].set_visible(False)
 
@@ -1008,7 +1226,7 @@ def plot_metrics_and_turnover_breakdown(
         color="#0f172a",
         y=0.985,
     )
-    fig.subplots_adjust(left=0.11, right=0.98, top=0.925, bottom=0.055)
+    fig.subplots_adjust(left=0.105, right=0.985, top=0.925, bottom=0.055)
     out = output_dir / "metrics_and_turnover_breakdown.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
