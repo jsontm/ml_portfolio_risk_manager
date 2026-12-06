@@ -35,6 +35,10 @@ from src.model.portfolio_oco import (
     RiskManagedPortfolio,
     SimplexFTRLPortfolio,
 )
+from src.model.regime_ml import (
+    BOCPDAdaptiveSchurPortfolio,
+    ContextualMetaPortfolio,
+)
 from src.model.risk_parity import OnlineERCPortfolio
 from src.model.signals import OnlineTSMOMPortfolio
 from src.reporting.metrics import (
@@ -199,8 +203,9 @@ def build_default_strategies(
     """Build the canonical portfolio strategy suite with output CSV filename keys.
 
     ``suite="legacy"`` returns the 13 v1 strategies; ``suite="all"`` (default) appends
-    the 16 modern v2-v6 OPS, risk-parity, hierarchical Schur, time-series momentum,
-    bandit, overlay, and meta-allocator strategies (29 total).
+    the 18 modern v2-v6 OPS, risk-parity, hierarchical Schur, time-series momentum,
+    BOCPD regime-adaptive, bandit, overlay, and contextual meta-allocator strategies
+    (hard-capped at 31 total).
     """
     if suite not in {"all", "legacy"}:
         raise ValueError(f"suite must be 'all' or 'legacy', got {suite!r}.")
@@ -549,6 +554,78 @@ def build_default_strategies(
                 cost_bps_hint=cost_bps,
                 share_alpha=0.015,
                 name="fixed_share_adahedge",
+            ),
+        ),
+        (
+            "bocpd_schur",
+            BOCPDAdaptiveSchurPortfolio(
+                gamma=0.5,
+                space="corr",
+                slow_half_life=63.0,
+                fast_half_life=15.0,
+                shrinkage=0.25,
+                rebalance_every=21,
+                stress_cooldown=5,
+                min_exposure=0.35,
+                stress_ewma_alpha=0.25,
+                hazard_rate=1.0 / 126.0,
+                max_run_length=250,
+                short_run_window=21,
+                max_active_bins=24,
+                name="bocpd_schur",
+            ),
+        ),
+        (
+            "contextual_meta",
+            ContextualMetaPortfolio(
+                [
+                    CompositeCostLBFTRLPortfolio(
+                        eta=1.5,
+                        cost_bps_hint=cost_bps,
+                        optimism="multiplicative",
+                        name="ctx_meta_comp_lb",
+                    ),
+                    OnlineSchurPortfolio(
+                        gamma=0.5,
+                        space="corr",
+                        ewma_decay=0.5 ** (1.0 / 63.0),
+                        shrinkage=0.25,
+                        rebalance_every=21,
+                        name="ctx_meta_schur",
+                    ),
+                    OnlineTSMOMPortfolio(
+                        horizons=(21, 63, 126, 252),
+                        vol_half_life=63.0,
+                        target_annual_vol=0.12,
+                        signal_scale=1.5,
+                        min_obs=21,
+                        rebalance_every=5,
+                        trade_smoothing=0.25,
+                        max_weight=0.35,
+                        name="ctx_meta_tsmom",
+                    ),
+                    AdaptiveConformalRiskPortfolio(
+                        ExponentiatedGradientPortfolio(eta=0.5, name="ctx_meta_aci_inner"),
+                        target_alpha=0.05,
+                        var_budget=0.024,
+                        risk_measure="cvar",
+                        reentry_smoothing=0.35,
+                        max_weight=0.35,
+                        cal_window=120,
+                        min_cal_observations=20,
+                        min_exposure=0.15,
+                        exposure_deadband=0.05,
+                        name="ctx_meta_aci_cvar",
+                    ),
+                ],
+                cost_bps_hint=cost_bps,
+                learning_rate=0.30,
+                adagrad_beta=0.05,
+                l2_reg=2.5,
+                rebalance_every=5,
+                meta_l1_penalty=0.06,
+                min_expert_weight=0.05,
+                name="contextual_meta",
             ),
         ),
     ]

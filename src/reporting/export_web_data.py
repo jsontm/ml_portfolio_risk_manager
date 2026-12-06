@@ -354,7 +354,7 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "EG (Helmbold)",
         "family": "Simplex OCO",
         "csv_template": "exponentiated_gradient_{ds}_stocks.csv",
-        "featured": True,
+        "featured": False,
         "dashed": False,
     },
     "log_barrier_ftrl": {
@@ -437,6 +437,14 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "featured": True,
         "dashed": False,
     },
+    "bocpd_schur": {
+        "label": "BOCPD-Adaptive Schur (Directional)",
+        "short_label": "BOCPD-Schur",
+        "family": "Trend & Regime",
+        "csv_template": "bocpd_schur_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
     "adahedge_meta": {
         "label": "AdaHedge Meta-Allocator",
         "short_label": "AdaHedge Meta",
@@ -450,6 +458,14 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
         "short_label": "FS-AdaHedge",
         "family": "Meta-Allocator",
         "csv_template": "fixed_share_adahedge_{ds}_stocks.csv",
+        "featured": True,
+        "dashed": False,
+    },
+    "contextual_meta": {
+        "label": "Contextual Softmax Meta (L2-FTRL)",
+        "short_label": "Context Meta",
+        "family": "Meta-Allocator",
+        "csv_template": "contextual_meta_{ds}_stocks.csv",
         "featured": True,
         "dashed": False,
     },
@@ -546,13 +562,14 @@ STRATEGY_METADATA: dict[str, dict[str, Any]] = {
 WEB_PRESETS: dict[str, list[str]] = {
     "featured": [
         "equal_weight",
-        "exponentiated_gradient",
         "composite_lb_ftrl",
         "dynamic_lb_ftrl",
         "vb_ftrl",
         "online_erc",
         "tsmom_vol_scaled",
+        "bocpd_schur",
         "fixed_share_adahedge",
+        "contextual_meta",
         "aci_cvar_eg",
     ],
     "modern_ops": [
@@ -566,12 +583,14 @@ WEB_PRESETS: dict[str, list[str]] = {
         "vb_ftrl",
         "adahedge_meta",
         "fixed_share_adahedge",
+        "contextual_meta",
     ],
     "risk": [
         "equal_weight",
         "online_erc",
         "online_schur",
         "tsmom_vol_scaled",
+        "bocpd_schur",
         "exponentiated_gradient",
         "risk_managed_eg",
         "risk_managed_ftrl_entropic",
@@ -582,6 +601,8 @@ WEB_PRESETS: dict[str, list[str]] = {
     "regime": [
         "equal_weight",
         "tsmom_vol_scaled",
+        "bocpd_schur",
+        "contextual_meta",
         "online_schur",
         "aci_cvar_eg",
         "fixed_share_adahedge",
@@ -937,6 +958,7 @@ _COST_AWARE_STRATEGIES: frozenset[str] = frozenset(
         "dynamic_lb_ftrl",
         "adahedge_meta",
         "fixed_share_adahedge",
+        "contextual_meta",
     }
 )
 
