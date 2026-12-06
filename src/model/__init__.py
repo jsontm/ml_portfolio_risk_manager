@@ -41,6 +41,12 @@ from src.model.portfolio_oco import (
     project_capped_simplex,
     project_simplex,
 )
+from src.model.regime_ml import (
+    BOCPDAdaptiveSchurPortfolio,
+    BOCPDDetector,
+    BOCPDState,
+    ContextualMetaPortfolio,
+)
 from src.model.risk_parity import (
     InverseVolatilityPortfolio,
     OnlineERCPortfolio,
@@ -51,7 +57,11 @@ from src.model.signals import OnlineTSMOMPortfolio
 __all__ = [
     "AdaHedgeMetaPortfolio",
     "AdaptiveConformalRiskPortfolio",
+    "BOCPDAdaptiveSchurPortfolio",
+    "BOCPDDetector",
+    "BOCPDState",
     "CompositeCostLBFTRLPortfolio",
+    "ContextualMetaPortfolio",
     "DampedOnlineNewtonPortfolio",
     "EpsilonGreedy",
     "EpsilonGreedyPortfolio",

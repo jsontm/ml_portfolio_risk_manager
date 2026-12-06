@@ -25,8 +25,10 @@ export const PALETTE_DARK = {
   online_erc: "#34d399",
   online_schur: "#fcd34d",
   tsmom_vol_scaled: "#06b6d4",
+  bocpd_schur: "#eab308",
   adahedge_meta: "#e879f9",
   fixed_share_adahedge: "#c084fc",
+  contextual_meta: "#84cc16",
   ftrl_opg: "#ec4899",
   turnover_reg_ftrl_opg: "#f43f5e",
   ftrl_rda: "#fda4af",
@@ -57,8 +59,10 @@ export const PALETTE_LIGHT = {
   online_erc: "#059669",
   online_schur: "#92400e",
   tsmom_vol_scaled: "#0e7490",
+  bocpd_schur: "#ca8a04",
   adahedge_meta: "#a21caf",
   fixed_share_adahedge: "#7e22ce",
+  contextual_meta: "#4d7c0f",
   ftrl_opg: "#9d174d",
   turnover_reg_ftrl_opg: "#e11d48",
   ftrl_rda: "#9f1239",
@@ -539,7 +543,9 @@ export function renderTimeSeries(
           s.id === "dynamic_lb_ftrl" ||
           s.id === "online_erc" ||
           s.id === "online_schur" ||
-          s.id === "tsmom_vol_scaled"
+          s.id === "tsmom_vol_scaled" ||
+          s.id === "bocpd_schur" ||
+          s.id === "contextual_meta"
         ? 2.1
         : 1.7;
     ctx.globalAlpha = isDimmed ? 0.18 : 0.96;
