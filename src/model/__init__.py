@@ -10,6 +10,7 @@ from src.model.hierarchical import (
     solve_schur_allocation,
     ward_seriation_order,
 )
+from src.model.learning_augmented import BlockRAMPortfolio
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     CompositeCostLBFTRLPortfolio,
@@ -23,6 +24,7 @@ from src.model.modern_ops import (
 )
 from src.model.overlays import (
     AdaptiveConformalRiskPortfolio,
+    EDetectorRiskOverlay,
     TurnoverRegularizedPortfolio,
     project_l1_euclidean_no_trade,
     project_l1_kl_no_trade,
@@ -60,9 +62,11 @@ __all__ = [
     "BOCPDAdaptiveSchurPortfolio",
     "BOCPDDetector",
     "BOCPDState",
+    "BlockRAMPortfolio",
     "CompositeCostLBFTRLPortfolio",
     "ContextualMetaPortfolio",
     "DampedOnlineNewtonPortfolio",
+    "EDetectorRiskOverlay",
     "EpsilonGreedy",
     "EpsilonGreedyPortfolio",
     "EqualWeightPortfolio",

@@ -10,6 +10,7 @@ from typing import Any, Literal
 from src.data.api_calls import DEFAULT_DATA_DIR, REPO_ROOT
 from src.data.json_functions import AlignedStockDataset
 from src.model.hierarchical import OnlineSchurPortfolio
+from src.model.learning_augmented import BlockRAMPortfolio
 from src.model.modern_ops import (
     AdaHedgeMetaPortfolio,
     CompositeCostLBFTRLPortfolio,
@@ -501,37 +502,17 @@ def build_default_strategies(
             ),
         ),
         (
-            "adahedge_meta",
-            AdaHedgeMetaPortfolio(
-                [
-                    ExponentiatedGradientPortfolio(eta=0.5, name="meta_eg"),
-                    LogBarrierFTRLPortfolio(
-                        eta=1.5,
-                        optimism="multiplicative",
-                        name="meta_lb_ftrl",
-                    ),
-                    SoftBayesPortfolio(eta=0.5, adaptive_lr=True, name="meta_soft_bayes"),
-                    TurnoverRegularizedPortfolio(
-                        FTRLPredictorPortfolio(
-                            reg_func="FTRL_PROXIMAL",
-                            loss="huber",
-                            alpha=0.1,
-                            beta=1.0,
-                            l1=0.005,
-                            l2=0.5,
-                            huber_delta=0.05,
-                            allocation="softmax",
-                            temperature=10.0,
-                            name="meta_ftrl_opg",
-                        ),
-                        turnover_penalty=kl_penalty,
-                        mode="l1_kl",
-                        name="meta_treg_ftrl",
-                    ),
-                ],
-                cost_bps_hint=cost_bps,
-                share_alpha=0.0,
-                name="adahedge_meta",
+            "block_ram",
+            BlockRAMPortfolio(
+                block_days=10,
+                hysteresis_z=0.20,
+                robustness_floor=0.90,
+                max_bucket_share=0.35,
+                contraction_gamma=0.0,
+                horizons=(21, 63, 126),
+                vol_half_life=63.0,
+                min_obs=21,
+                name="block_ram",
             ),
         ),
         (
