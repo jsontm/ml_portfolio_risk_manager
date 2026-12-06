@@ -25,6 +25,7 @@ from src.reporting.main_report import (
     run_benchmark_suite,
 )
 from src.reporting.metrics import CostModel
+from src.reporting.walk_forward import format_walk_forward_report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -45,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--suite",
         choices=["all", "legacy"],
         default="all",
-        help="Strategy suite to run: 'all' (28 v5 strategies) or 'legacy' (13 v1 strategies).",
+        help="Strategy suite to run: 'all' (31 v6 strategies) or 'legacy' (13 v1 strategies).",
     )
     parser.add_argument(
         "--cost-bps",
@@ -110,6 +111,56 @@ def _build_parser() -> argparse.ArgumentParser:
             "Compute Combinatorially Symmetric Cross-Validation (CSCV) Probability of "
             "Backtest Overfitting (PBO) and guarded MinBTL per dataset."
         ),
+    )
+    parser.add_argument(
+        "--walk-forward-report",
+        action="store_true",
+        help=(
+            "Run single-pass Selection-Cutoff Embargo Walk-Forward CV with exact "
+            "drifted fold-switch transaction cost repricing."
+        ),
+    )
+    parser.add_argument(
+        "--wf-train-days",
+        type=int,
+        default=None,
+        help=(
+            "Minimum training window in trading days for --walk-forward-report "
+            "(default: 504 on >=2,000d datasets, 252 otherwise)."
+        ),
+    )
+    parser.add_argument(
+        "--wf-test-days",
+        type=int,
+        default=None,
+        help=(
+            "Out-of-sample fold length in trading days for --walk-forward-report "
+            "(default: 252 on >=2,000d datasets, 126 otherwise)."
+        ),
+    )
+    parser.add_argument(
+        "--wf-embargo-days",
+        type=int,
+        default=21,
+        help="Temporal selection-cutoff embargo gap in trading days (default: 21).",
+    )
+    parser.add_argument(
+        "--wf-metric",
+        choices=["sharpe", "calmar", "return"],
+        default="sharpe",
+        help="In-sample selection metric for --walk-forward-report (default: sharpe).",
+    )
+    parser.add_argument(
+        "--wf-window-mode",
+        choices=["expanding", "rolling"],
+        default="expanding",
+        help="Training window mode for --walk-forward-report (default: expanding).",
+    )
+    parser.add_argument(
+        "--wf-top-m",
+        type=int,
+        default=1,
+        help="Number of top IS strategies blended equally per OOS fold (default: 1).",
     )
     parser.add_argument(
         "--capacity-report",
@@ -264,6 +315,8 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
             )
         if ds_data.get("pbo_report") is not None:
             lines.append(_format_pbo_section(ds_name, ds_data["pbo_report"]))
+        if ds_data.get("walk_forward_report") is not None:
+            lines.append(format_walk_forward_report(ds_data["walk_forward_report"]))
         lines.append("")
     if output_dir is not None:
         lines.append(f"Summary JSON written to: {output_dir / 'summary_report.json'}")
@@ -352,6 +405,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--mc-trials must be >= 1.")
     if args.max_entries is not None and args.max_entries < 2:
         parser.error("--max-entries must be >= 2.")
+    if args.wf_train_days is not None and args.wf_train_days < 20:
+        parser.error("--wf-train-days must be >= 20.")
+    if args.wf_test_days is not None and args.wf_test_days < 20:
+        parser.error("--wf-test-days must be >= 20.")
+    if args.wf_embargo_days < 0:
+        parser.error("--wf-embargo-days must be >= 0.")
+    if args.wf_top_m < 1:
+        parser.error("--wf-top-m must be >= 1.")
 
     dataset_names = (
         available_datasets(modern_etfs_csv=args.modern_etfs_csv)
@@ -389,6 +450,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_entries=args.max_entries,
                 write_outputs=not args.no_write,
                 include_pbo=args.pbo_report,
+                include_walk_forward=args.walk_forward_report,
+                wf_train_days=args.wf_train_days,
+                wf_test_days=args.wf_test_days,
+                wf_embargo_days=args.wf_embargo_days,
+                wf_metric=args.wf_metric,
+                wf_window_mode=args.wf_window_mode,
+                wf_top_m=args.wf_top_m,
             )
             sweep_payload["runs"][f"{bps:g}"] = run_summary
             if not args.emit_json:
@@ -413,6 +481,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_entries=args.max_entries,
         write_outputs=not args.no_write,
         include_pbo=args.pbo_report,
+        include_walk_forward=args.walk_forward_report,
+        wf_train_days=args.wf_train_days,
+        wf_test_days=args.wf_test_days,
+        wf_embargo_days=args.wf_embargo_days,
+        wf_metric=args.wf_metric,
+        wf_window_mode=args.wf_window_mode,
+        wf_top_m=args.wf_top_m,
     )
 
     cap_tables: list[str] = []
