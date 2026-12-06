@@ -7,7 +7,7 @@
 
 import { fmtEVal, fmtPct, niceLogTicks, niceTicks } from "./math.js";
 
-// Accessible, theme-aware strategy palettes across all 28 strategies
+// Accessible, theme-aware strategy palettes across all strategies
 export const PALETTE_DARK = {
   equal_weight: "#e2e8f0",
   ftl_best_asset: "#f59e0b",
@@ -24,6 +24,7 @@ export const PALETTE_DARK = {
   vb_ftrl: "#818cf8",
   online_erc: "#34d399",
   online_schur: "#fcd34d",
+  tsmom_vol_scaled: "#06b6d4",
   adahedge_meta: "#e879f9",
   fixed_share_adahedge: "#c084fc",
   ftrl_opg: "#ec4899",
@@ -55,6 +56,7 @@ export const PALETTE_LIGHT = {
   vb_ftrl: "#4f46e5",
   online_erc: "#059669",
   online_schur: "#92400e",
+  tsmom_vol_scaled: "#0e7490",
   adahedge_meta: "#a21caf",
   fixed_share_adahedge: "#7e22ce",
   ftrl_opg: "#9d174d",
@@ -536,7 +538,8 @@ export function renderTimeSeries(
           s.id === "composite_lb_ftrl" ||
           s.id === "dynamic_lb_ftrl" ||
           s.id === "online_erc" ||
-          s.id === "online_schur"
+          s.id === "online_schur" ||
+          s.id === "tsmom_vol_scaled"
         ? 2.1
         : 1.7;
     ctx.globalAlpha = isDimmed ? 0.18 : 0.96;

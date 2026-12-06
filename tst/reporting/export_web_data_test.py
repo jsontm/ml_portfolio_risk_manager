@@ -125,9 +125,11 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
     assert manifest["default_dataset"] == "big"
     assert manifest["bps_presets"] == ["0", "10", "25", "50"]
     assert manifest["default_bps"] == "10"
-    assert len(manifest["strategies"]) == 28
+    assert len(manifest["strategies"]) == 29
     assert "online_schur" in manifest["presets"]["risk"]
-    assert len(manifest["presets"]["featured"]) == 8
+    assert "tsmom_vol_scaled" in manifest["presets"]["featured"]
+    assert "tsmom_vol_scaled" in manifest["presets"]["risk"]
+    assert len(manifest["presets"]["featured"]) == 9
     assert manifest["datasets"]["big"]["meta_file"] == "ds_big_meta.json"
     assert manifest["datasets"]["big"]["bps_files"]["10"] == "ds_big_bps10.json"
 
@@ -146,7 +148,7 @@ def test_export_chunked_v4_bundle_payload_budgets_and_invariants(tmp_path: Path)
         snap = json.loads(written[f"ds_big_bps{bps_key}.json"].read_text(encoding="utf-8"))
         assert snap["schema_version"] == BUNDLE_SCHEMA_VERSION
         assert snap["trace_encoding"] == "log_bps_delta"
-        assert len(snap["strategies"]) == 28
+        assert len(snap["strategies"]) == 29
         assert "traces_log_bps_delta" in snap
         assert "traces_delta_bps" not in snap
         assert "traces_bps" not in snap
@@ -330,7 +332,7 @@ def test_modern_regimes_csv_end_to_end_cli_and_web_bundle(tmp_path: Path) -> Non
     assert decoded_rf == pytest.approx(list(synth.risk_free_returns), abs=2e-6)
 
     snap_10 = json.loads(written["ds_modern_regimes_bps10.json"].read_text(encoding="utf-8"))
-    assert len(snap_10["strategies"]) == 28
+    assert len(snap_10["strategies"]) == 29
     assert "traces_log_bps_delta" in snap_10
 
 
