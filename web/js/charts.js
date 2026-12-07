@@ -2544,3 +2544,770 @@ export function renderShockReplay(
 
   return hitBars;
 }
+
+/**
+ * Render Quant Lab Exact Embargoed Walk-Forward CV chart:
+ *   - Translucent vertical fold-winner bands colored by each fold's selected strategy
+ *   - Bold stitched OOS curve (exact boundary switch costs) vs. dashed Equal-Weight OOS
+ *   - Fold switch diamond markers & interactive crosshair returning plotBox geometry
+ */
+export function renderWalkForwardChart(
+  ctx,
+  width,
+  height,
+  { dates, wfData, strategyMetaById, theme, hoverIndex },
+) {
+  const fontMono = cssVar("--font-mono");
+  const fontSans = cssVar("--font-sans");
+  const textPrimary = cssVar("--text-primary");
+  const textMuted = cssVar("--text-muted");
+  const accent = cssVar("--accent");
+  const borderStrong = cssVar("--border-strong");
+
+  if (!wfData || !wfData.valid || !wfData.spliced) {
+    ctx.fillStyle = textMuted;
+    ctx.font = `12px ${fontSans}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      wfData?.reason ||
+        "Embargoed Walk-Forward CV ledger not available for this dataset.",
+      width / 2,
+      height / 2,
+    );
+    return null;
+  }
+
+  const { spliced } = wfData;
+  const { oosStart, nOos, oosCum, ewOosCum, folds } = spliced;
+  const pad = { top: 30, right: 20, bottom: 32, left: 66 };
+  const plotW = Math.max(80, width - pad.left - pad.right);
+  const plotH = Math.max(80, height - pad.top - pad.bottom);
+
+  let minV = 0;
+  let maxV = 0;
+  for (let i = 0; i < nOos; i += 1) {
+    const v = oosCum[i];
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    if (ewOosCum) {
+      const ev = ewOosCum[i];
+      if (ev < minV) minV = ev;
+      if (ev > maxV) maxV = ev;
+    }
+  }
+  const spanRaw = Math.max(0.05, maxV - minV);
+  const dMin = minV - spanRaw * 0.08;
+  const dMax = maxV + spanRaw * 0.14;
+  const yTicks = niceTicks(dMin, dMax, 5);
+  const yLo = Math.min(dMin, yTicks[0]);
+  const yHi = Math.max(dMax, yTicks[yTicks.length - 1]);
+  const ySpan = Math.max(1e-6, yHi - yLo);
+
+  const xOf = (i) => pad.left + (i / Math.max(1, nOos - 1)) * plotW;
+  const yOf = (v) => pad.top + plotH - ((v - yLo) / ySpan) * plotH;
+
+  const { grid: gridColor, axisText } = gridColors(theme);
+  const shortOf = (sid) =>
+    (strategyMetaById && strategyMetaById.get(sid)?.short_label) || sid;
+
+  // Determine hovered fold (if any)
+  let hoverFoldIdx = -1;
+  if (hoverIndex !== null && hoverIndex >= 0 && hoverIndex < nOos) {
+    hoverFoldIdx = folds.findIndex(
+      (f) => hoverIndex >= f.relStart && hoverIndex < f.relEnd,
+    );
+  }
+
+  // 1. Colored vertical fold-winner bands
+  folds.forEach((f, idx) => {
+    const x0 = xOf(f.relStart);
+    const x1 = xOf(Math.min(nOos - 1, f.relEnd - 1));
+    const bandW = Math.max(2, (idx === folds.length - 1 ? pad.left + plotW : xOf(f.relEnd)) - x0);
+    const col = getStrategyColor(f.winnerId, theme);
+    const isHov = idx === hoverFoldIdx;
+
+    ctx.save();
+    ctx.fillStyle = col;
+    ctx.globalAlpha = isHov
+      ? theme === "light"
+        ? 0.16
+        : 0.18
+      : theme === "light"
+        ? 0.065
+        : 0.085;
+    ctx.fillRect(x0, pad.top, bandW, plotH);
+
+    // Subtle fold boundary separator
+    if (idx > 0) {
+      ctx.globalAlpha = 0.45;
+      ctx.strokeStyle = borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x0, pad.top);
+      ctx.lineTo(x0, pad.top + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Compact fold winner pill at top of band if wide enough
+    if (bandW >= 38) {
+      ctx.globalAlpha = isHov ? 1.0 : 0.85;
+      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.fillStyle = col;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      const lbl = truncateLabel(ctx, shortOf(f.winnerId), bandW - 6);
+      ctx.fillText(lbl, x0 + bandW * 0.5, pad.top + 4);
+    }
+    ctx.restore();
+    void x1;
+  });
+
+  // 2. Horizontal gridlines & Y-axis labels
+  ctx.font = `10.5px ${fontMono}`;
+  ctx.textBaseline = "middle";
+  yTicks.forEach((t) => {
+    const y = yOf(t);
+    if (y < pad.top - 2 || y > pad.top + plotH + 2) return;
+    const isZero = Math.abs(t) < 1e-6;
+    ctx.strokeStyle = isZero ? borderStrong : gridColor;
+    ctx.lineWidth = isZero ? 1.2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+
+    ctx.fillStyle = isZero ? textPrimary : axisText;
+    ctx.textAlign = "right";
+    ctx.fillText(fmtPct(t, 0, true), pad.left - 8, y);
+  });
+
+  // 3. X-axis date ticks
+  const nXTicks = Math.min(7, Math.max(3, Math.floor(plotW / 105)));
+  ctx.fillStyle = axisText;
+  ctx.font = `10px ${fontMono}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let k = 0; k < nXTicks; k += 1) {
+    const i = Math.round((k * (nOos - 1)) / Math.max(1, nXTicks - 1));
+    const dt = dates[oosStart + i] || "";
+    ctx.fillText(dt.slice(0, 7), xOf(i), pad.top + plotH + 8);
+  }
+
+  // 4. Equal-Weight OOS dashed benchmark line
+  if (ewOosCum) {
+    ctx.save();
+    ctx.strokeStyle = getStrategyColor("equal_weight", theme);
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    for (let i = 0; i < nOos; i += 1) {
+      const px = xOf(i);
+      const py = yOf(ewOosCum[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // 5. Stitched Walk-Forward Top-1 primary curve
+  ctx.save();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2.4;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  for (let i = 0; i < nOos; i += 1) {
+    const px = xOf(i);
+    const py = yOf(oosCum[i]);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+
+  // Fold-switch markers (diamonds where strategy switched across fold boundary)
+  folds.forEach((f, idx) => {
+    if (idx === 0 || f.winnerId === folds[idx - 1].winnerId) return;
+    const px = xOf(f.relStart);
+    const py = yOf(oosCum[f.relStart]);
+    ctx.fillStyle = getStrategyColor(f.winnerId, theme);
+    ctx.strokeStyle = theme === "light" ? "#ffffff" : "#0b0f17";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(px, py - 4.2);
+    ctx.lineTo(px + 4.2, py);
+    ctx.lineTo(px, py + 4.2);
+    ctx.lineTo(px - 4.2, py);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  });
+  ctx.restore();
+
+  // 6. Top-left compact legend
+  ctx.save();
+  ctx.font = `600 10px ${fontSans}`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  const ly = 14;
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(pad.left, ly);
+  ctx.lineTo(pad.left + 14, ly);
+  ctx.stroke();
+  ctx.fillStyle = textPrimary;
+  ctx.fillText("Walk-Forward Top-1 (Stitched OOS)", pad.left + 19, ly);
+
+  const ewLegX = pad.left + 216;
+  ctx.strokeStyle = getStrategyColor("equal_weight", theme);
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(ewLegX, ly);
+  ctx.lineTo(ewLegX + 14, ly);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = textMuted;
+  ctx.fillText("Equal-Weight (OOS)", ewLegX + 19, ly);
+
+  const swLegX = ewLegX + 148;
+  if (swLegX + 120 < width - pad.right) {
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.moveTo(swLegX + 4, ly - 3.5);
+    ctx.lineTo(swLegX + 7.5, ly);
+    ctx.lineTo(swLegX + 4, ly + 3.5);
+    ctx.lineTo(swLegX + 0.5, ly);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = textMuted;
+    ctx.fillText("Fold Switch (real tx cost)", swLegX + 12, ly);
+  }
+  ctx.restore();
+
+  // 7. Interactive hover crosshair
+  if (hoverIndex !== null && hoverIndex >= 0 && hoverIndex < nOos) {
+    const hx = xOf(hoverIndex);
+    ctx.save();
+    ctx.strokeStyle = borderStrong;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, pad.top);
+    ctx.lineTo(hx, pad.top + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const drawDot = (val, col) => {
+      const py = yOf(val);
+      ctx.fillStyle = col;
+      ctx.strokeStyle = theme === "light" ? "#ffffff" : "#0b0f17";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(hx, py, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    };
+    if (ewOosCum) drawDot(ewOosCum[hoverIndex], getStrategyColor("equal_weight", theme));
+    drawDot(oosCum[hoverIndex], accent);
+    ctx.restore();
+  }
+
+  return {
+    pad,
+    plotW,
+    plotH,
+    startIdx: 0,
+    endIdx: nOos - 1,
+  };
+}
+
+/**
+ * Render Quant Lab Live Multi-Factor Attribution Dual-Panel Canvas2D view:
+ *   - Left (52%): Arithmetic Annualized Return Attribution Waterfall
+ *                 (Alpha + sum_k beta_k * mean(f_k) = Annualized Excess Return)
+ *   - Right (48%): Factor Betas with 95% Symmetrized Newey-West HAC Confidence Whiskers
+ *
+ * Returns hit-testable `{ waterfallBars, betaRows }` geometry for hover tooltips.
+ */
+export function renderFactorAttribution(
+  ctx,
+  width,
+  height,
+  { attrData, targetLabel, factorModelType, theme, hoverFactorItem },
+) {
+  const fontMono = cssVar("--font-mono");
+  const fontSans = cssVar("--font-sans");
+  const textPrimary = cssVar("--text-primary");
+  const textSecondary = cssVar("--text-secondary");
+  const textMuted = cssVar("--text-muted");
+  const borderSubtle = cssVar("--border-subtle");
+  const borderStrong = cssVar("--border-strong");
+  const posColor = cssVar("--positive");
+  const negColor = cssVar("--negative");
+  const accentColor = cssVar("--accent");
+  const { grid: gridColor, axisText } = gridColors(theme);
+
+  if (!attrData || !attrData.valid) {
+    ctx.fillStyle = textMuted;
+    ctx.font = `12px ${fontSans}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      attrData?.reason || "Loading factor returns for HAC attribution...",
+      width / 2,
+      height / 2,
+    );
+    return { waterfallBars: [], betaRows: [] };
+  }
+
+  const splitX = Math.round(width * 0.52);
+
+  // Subtle vertical panel divider
+  ctx.save();
+  ctx.strokeStyle = borderSubtle;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(splitX, 14);
+  ctx.lineTo(splitX, height - 14);
+  ctx.stroke();
+  ctx.restore();
+
+  // =========================================================================
+  // LEFT PANEL: Arithmetic Annualized Excess Return Waterfall
+  // =========================================================================
+  const lPad = { top: 34, right: 18, bottom: 42, left: 54 };
+  const lPlotW = Math.max(80, splitX - lPad.left - lPad.right);
+  const lPlotH = Math.max(80, height - lPad.top - lPad.bottom);
+
+  const wfSteps = [
+    {
+      kind: "alpha",
+      id: "ALPHA",
+      label: "Alpha",
+      fullLabel: "Alpha (Idiosyncratic)",
+      val: attrData.annualizedAlpha * 100,
+      se: attrData.annualizedAlphaSeHac * 100,
+      tStat: attrData.alphaTStat,
+      pValue: attrData.alphaPValue,
+      beta: null,
+      factorMeanAnn: null,
+    },
+    ...attrData.exposures.map((exp) => ({
+      kind: "factor",
+      id: exp.id,
+      label: exp.id,
+      fullLabel: exp.label,
+      val: exp.annualizedReturnContrib * 100,
+      se: exp.seHac,
+      tStat: exp.tStat,
+      pValue: exp.pValue,
+      beta: exp.beta,
+      factorMeanAnn: exp.factorAnnualizedMean * 100,
+    })),
+    {
+      kind: "total",
+      id: "EXCESS",
+      label: "Excess/yr",
+      fullLabel: "Total Excess Return (Arith.)",
+      val: attrData.annualizedExcessReturn * 100,
+      se: null,
+      tStat: null,
+      pValue: null,
+      beta: null,
+      factorMeanAnn: null,
+    },
+  ];
+
+  // Compute cumulative bridge coordinates [yStart, yEnd]
+  let running = 0;
+  let wfMin = 0;
+  let wfMax = 0;
+  const wfCoords = wfSteps.map((step) => {
+    let lo;
+    let hi;
+    if (step.kind === "total") {
+      lo = 0;
+      hi = step.val;
+    } else {
+      lo = running;
+      hi = running + step.val;
+      running = hi;
+    }
+    wfMin = Math.min(wfMin, lo, hi);
+    wfMax = Math.max(wfMax, lo, hi);
+    return { ...step, startPct: lo, endPct: hi };
+  });
+
+  const wfSpanRaw = Math.max(2.0, wfMax - wfMin);
+  const wfTicks = niceTicks(
+    wfMin - wfSpanRaw * 0.16,
+    wfMax + wfSpanRaw * 0.2,
+    5,
+  );
+  const wyLo = Math.min(wfMin - wfSpanRaw * 0.14, wfTicks[0]);
+  const wyHi = Math.max(wfMax + wfSpanRaw * 0.18, wfTicks[wfTicks.length - 1]);
+  const wySpan = Math.max(1e-6, wyHi - wyLo);
+  const wyOf = (pct) => lPad.top + lPlotH - ((pct - wyLo) / wySpan) * lPlotH;
+  const wyZero = wyOf(0);
+
+  // Left title
+  ctx.save();
+  ctx.font = `600 11px ${fontSans}`;
+  ctx.fillStyle = textPrimary;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(
+    truncateLabel(
+      ctx,
+      `Return Waterfall (%/yr) · ${targetLabel}`,
+      splitX - lPad.left - 12,
+    ),
+    lPad.left,
+    10,
+  );
+  ctx.restore();
+
+  // Horizontal gridlines on left panel
+  ctx.font = `10px ${fontMono}`;
+  ctx.textBaseline = "middle";
+  wfTicks.forEach((t) => {
+    const y = wyOf(t);
+    if (y < lPad.top - 2 || y > lPad.top + lPlotH + 2) return;
+    const isZero = Math.abs(t) < 1e-6;
+    ctx.strokeStyle = isZero ? borderStrong : gridColor;
+    ctx.lineWidth = isZero ? 1.3 : 1;
+    ctx.beginPath();
+    ctx.moveTo(lPad.left, y);
+    ctx.lineTo(lPad.left + lPlotW, y);
+    ctx.stroke();
+
+    ctx.fillStyle = isZero ? textPrimary : axisText;
+    ctx.textAlign = "right";
+    const sgn = t > 0 ? "+" : "";
+    ctx.fillText(`${sgn}${t.toFixed(Math.abs(t) < 10 ? 1 : 0)}%`, lPad.left - 7, y);
+  });
+
+  const nCols = wfCoords.length;
+  const slotW = lPlotW / nCols;
+  const barW = Math.max(18, Math.min(48, slotW * 0.62));
+  const waterfallBars = [];
+
+  wfCoords.forEach((c, idx) => {
+    const cx = lPad.left + (idx + 0.5) * slotW;
+    const bx = cx - barW * 0.5;
+    const yA = wyOf(c.startPct);
+    const yB = wyOf(c.endPct);
+    const topY = Math.min(yA, yB);
+    const barH = Math.max(2.5, Math.abs(yB - yA));
+    const isHov =
+      hoverFactorItem &&
+      hoverFactorItem.panel === "waterfall" &&
+      hoverFactorItem.idx === idx;
+
+    waterfallBars.push({
+      panel: "waterfall",
+      idx,
+      x: bx - 4,
+      y: lPad.top,
+      w: barW + 8,
+      h: lPlotH,
+      data: c,
+    });
+
+    // Connector line from previous step end to this step start
+    if (idx > 0 && idx < nCols - 1) {
+      const prevCx = lPad.left + (idx - 0.5) * slotW;
+      ctx.save();
+      ctx.strokeStyle = borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(prevCx + barW * 0.5, yA);
+      ctx.lineTo(bx, yA);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    } else if (idx === nCols - 1) {
+      const prevCx = lPad.left + (idx - 0.5) * slotW;
+      ctx.save();
+      ctx.strokeStyle = borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(prevCx + barW * 0.5, yB);
+      ctx.lineTo(bx, yB);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    ctx.save();
+    if (c.kind === "total") {
+      ctx.fillStyle = accentColor;
+      ctx.globalAlpha = isHov ? 0.96 : 0.78;
+    } else if (c.kind === "alpha") {
+      ctx.fillStyle = c.val >= 0 ? posColor : negColor;
+      ctx.globalAlpha = isHov ? 1.0 : 0.92;
+    } else {
+      ctx.fillStyle = c.val >= 0 ? posColor : negColor;
+      ctx.globalAlpha = isHov ? 0.98 : 0.68;
+    }
+    ctx.beginPath();
+    ctx.roundRect(bx, topY, barW, barH, 3);
+    ctx.fill();
+
+    if (isHov || c.kind === "total") {
+      ctx.globalAlpha = 1.0;
+      ctx.strokeStyle = isHov ? textPrimary : accentColor;
+      ctx.lineWidth = isHov ? 1.5 : 1.1;
+      ctx.stroke();
+    }
+
+    // Value label above positive / below negative bar
+    ctx.globalAlpha = 1.0;
+    ctx.font = `${isHov ? "700" : "600"} 9.5px ${fontMono}`;
+    ctx.fillStyle = isHov
+      ? textPrimary
+      : c.kind === "total"
+        ? accentColor
+        : c.val >= 0
+          ? posColor
+          : negColor;
+    ctx.textAlign = "center";
+    const sgn = c.val > 0 ? "+" : "";
+    const valStr = `${sgn}${c.val.toFixed(1)}%`;
+    if (c.val >= 0) {
+      ctx.textBaseline = "bottom";
+      ctx.fillText(valStr, cx, Math.max(lPad.top + 10, topY - 4));
+    } else {
+      ctx.textBaseline = "top";
+      ctx.fillText(valStr, cx, Math.min(lPad.top + lPlotH - 10, topY + barH + 4));
+    }
+
+    // Bottom X label
+    ctx.fillStyle = isHov ? textPrimary : textSecondary;
+    ctx.font = `${c.kind === "total" || c.kind === "alpha" ? "600" : "500"} 9.8px ${fontMono}`;
+    ctx.textBaseline = "top";
+    ctx.fillText(c.label, cx, lPad.top + lPlotH + 8);
+    ctx.restore();
+  });
+
+  // Left footnote
+  ctx.save();
+  ctx.font = `400 9px ${fontMono}`;
+  ctx.fillStyle = textMuted;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(
+    "Arithmetic excess-return identity: α + Σ β_k·E[f_k] ≡ Excess/yr",
+    lPad.left + lPlotW * 0.5,
+    height - 5,
+  );
+  ctx.restore();
+  void wyZero;
+
+  // =========================================================================
+  // RIGHT PANEL: Factor Betas (β_k) with 95% Newey-West HAC Whiskers
+  // =========================================================================
+  const rPad = { top: 34, right: 56, bottom: 42, left: 124 };
+  const rLeft = splitX + rPad.left;
+  const rPlotW = Math.max(80, width - rLeft - rPad.right);
+  const rPlotH = Math.max(80, height - rPad.top - rPad.bottom);
+
+  const exposures = attrData.exposures;
+  let bMin = -0.15;
+  let bMax = 0.25;
+  exposures.forEach((e) => {
+    const ci = 1.96 * e.seHac;
+    bMin = Math.min(bMin, e.beta - ci);
+    bMax = Math.max(bMax, e.beta + ci);
+  });
+  const bSpanRaw = Math.max(0.4, bMax - bMin);
+  const bTicks = niceTicks(bMin - bSpanRaw * 0.12, bMax + bSpanRaw * 0.14, 5);
+  const bxLo = Math.min(bMin - bSpanRaw * 0.1, bTicks[0]);
+  const bxHi = Math.max(bMax + bSpanRaw * 0.14, bTicks[bTicks.length - 1]);
+  const bxSpan = Math.max(1e-6, bxHi - bxLo);
+  const bxOf = (b) => rLeft + ((b - bxLo) / bxSpan) * rPlotW;
+  const bxZero = bxOf(0);
+
+  // Right title
+  ctx.save();
+  ctx.font = `600 11px ${fontSans}`;
+  ctx.fillStyle = textPrimary;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  const modelTag =
+    factorModelType === "macro_etf" ? "4-Factor Macro" : "3-Factor Style";
+  ctx.fillText(
+    `Factor Betas ± 95% HAC CI (${modelTag})`,
+    splitX + 14,
+    10,
+  );
+  ctx.restore();
+
+  // Vertical gridlines & X-axis beta labels
+  ctx.font = `10px ${fontMono}`;
+  ctx.textBaseline = "top";
+  bTicks.forEach((t) => {
+    const x = bxOf(t);
+    if (x < rLeft - 2 || x > rLeft + rPlotW + 2) return;
+    const isZero = Math.abs(t) < 1e-6;
+    ctx.strokeStyle = isZero ? borderStrong : gridColor;
+    ctx.lineWidth = isZero ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.moveTo(x, rPad.top);
+    ctx.lineTo(x, rPad.top + rPlotH);
+    ctx.stroke();
+
+    ctx.fillStyle = isZero ? textPrimary : axisText;
+    ctx.textAlign = "center";
+    const sgn = t > 0 ? "+" : "";
+    ctx.fillText(`${sgn}${t.toFixed(1)}`, x, rPad.top + rPlotH + 8);
+  });
+
+  // Crisp zero beta axis
+  ctx.strokeStyle = borderStrong;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(bxZero, rPad.top);
+  ctx.lineTo(bxZero, rPad.top + rPlotH);
+  ctx.stroke();
+
+  const nRows = exposures.length;
+  const maxRowH = 52;
+  const rowH = Math.min(maxRowH, rPlotH / Math.max(1, nRows));
+  const totalRowsH = rowH * nRows;
+  const startY = rPad.top + Math.max(0, (rPlotH - totalRowsH) * 0.5);
+  const bBarH = Math.max(12, Math.min(20, rowH * 0.44));
+  const betaRows = [];
+
+  const compactFactorLabel = (raw) => {
+    if (raw.startsWith("Trend (")) return "Trend (63d Mom)";
+    if (raw.startsWith("Low-Vol (")) return "Low-Vol (63d IV)";
+    return raw;
+  };
+
+  exposures.forEach((exp, idx) => {
+    const yTop = startY + idx * rowH;
+    const yCenter = yTop + rowH * 0.5;
+    const isHov =
+      hoverFactorItem &&
+      hoverFactorItem.panel === "beta" &&
+      hoverFactorItem.idx === idx;
+    const isSig = exp.pValue < 0.05;
+    const sigStars = exp.pValue < 0.01 ? "**" : isSig ? "*" : "";
+
+    betaRows.push({
+      panel: "beta",
+      idx,
+      x: splitX + 6,
+      y: yTop,
+      w: width - splitX - 12,
+      h: rowH,
+      data: exp,
+    });
+
+    if (isHov) {
+      ctx.save();
+      ctx.fillStyle =
+        theme === "light"
+          ? "rgba(37, 99, 235, 0.07)"
+          : "rgba(122, 179, 255, 0.10)";
+      ctx.fillRect(splitX + 8, yTop + 2, width - splitX - 16, rowH - 4);
+      ctx.restore();
+    }
+
+    // Factor label on left of right panel
+    ctx.save();
+    ctx.font = `${isHov ? "600" : "500"} 10.5px ${fontSans}`;
+    ctx.fillStyle = isHov ? textPrimary : textSecondary;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      truncateLabel(ctx, compactFactorLabel(exp.label), rPad.left - 14),
+      rLeft - 10,
+      yCenter,
+    );
+
+    // Diverging Beta bar around 0
+    const xEnd = bxOf(exp.beta);
+    const xBar = Math.min(bxZero, xEnd);
+    const wBar = Math.abs(xEnd - bxZero);
+    const isPos = exp.beta >= 0;
+    if (wBar > 0.5) {
+      ctx.fillStyle = isPos ? accentColor : negColor;
+      ctx.globalAlpha = isHov ? 0.96 : isSig ? 0.78 : 0.42;
+      ctx.beginPath();
+      ctx.roundRect(
+        xBar,
+        yCenter - bBarH * 0.5,
+        wBar,
+        bBarH,
+        isPos ? [0, 3, 3, 0] : [3, 0, 0, 3],
+      );
+      ctx.fill();
+    }
+
+    // 95% HAC Confidence Whisker (±1.96 * SE_HAC)
+    const ci = 1.96 * exp.seHac;
+    const xLo = bxOf(exp.beta - ci);
+    const xHi = bxOf(exp.beta + ci);
+    ctx.globalAlpha = isHov ? 1.0 : 0.92;
+    ctx.strokeStyle = textPrimary;
+    ctx.lineWidth = isHov ? 1.8 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(xLo, yCenter);
+    ctx.lineTo(xHi, yCenter);
+    ctx.moveTo(xLo, yCenter - 5);
+    ctx.lineTo(xLo, yCenter + 5);
+    ctx.moveTo(xHi, yCenter - 5);
+    ctx.lineTo(xHi, yCenter + 5);
+    ctx.stroke();
+
+    // Point estimate dot
+    ctx.fillStyle = isPos ? accentColor : negColor;
+    ctx.strokeStyle = theme === "light" ? "#ffffff" : "#0b0f17";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(xEnd, yCenter, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Compact numeric beta label cleanly right of whisker (using right margin headroom)
+    const bSign = exp.beta >= 0 ? "+" : "";
+    const bLbl = `${bSign}${exp.beta.toFixed(2)}${sigStars}`;
+    ctx.font = `${isHov ? "700" : "600"} 9.5px ${fontMono}`;
+    ctx.fillStyle = isHov ? textPrimary : isSig ? textPrimary : textMuted;
+    ctx.textBaseline = "middle";
+    const rightSpace = width - 6 - xHi;
+    if (rightSpace >= 42) {
+      ctx.textAlign = "left";
+      ctx.fillText(bLbl, xHi + 6, yCenter);
+    } else {
+      ctx.textAlign = "right";
+      ctx.fillText(bLbl, Math.max(rLeft + 34, xLo - 6), yCenter);
+    }
+    ctx.restore();
+  });
+
+  // Right footnote
+  ctx.save();
+  ctx.font = `400 9px ${fontMono}`;
+  ctx.fillStyle = textMuted;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(
+    `NW HAC Lag=${attrData.nwLag} · N=${attrData.nObs}d · * p<0.05  ** p<0.01`,
+    rLeft + rPlotW * 0.5,
+    height - 5,
+  );
+  ctx.restore();
+
+  return { waterfallBars, betaRows };
+}
+
