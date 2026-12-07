@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from src.model.portfolio_oco import PortfolioStrategy
+from src.reporting.attribution import format_attribution_report
 from src.reporting.capacity import (
     DEFAULT_CAPACITY_STRATEGIES,
     format_capacity_report,
@@ -161,6 +162,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Number of top IS strategies blended equally per OOS fold (default: 1).",
+    )
+    parser.add_argument(
+        "--attribution-report",
+        action="store_true",
+        help=(
+            "Run multi-factor excess-return OLS attribution with symmetrized Bartlett "
+            "Newey-West HAC standard errors (macro ETFs on modern_regimes, causal style "
+            "factors on equity universes)."
+        ),
     )
     parser.add_argument(
         "--capacity-report",
@@ -317,6 +327,8 @@ def _format_table(summary: dict[str, Any], *, output_dir: Path | None = None) ->
             lines.append(_format_pbo_section(ds_name, ds_data["pbo_report"]))
         if ds_data.get("walk_forward_report") is not None:
             lines.append(format_walk_forward_report(ds_data["walk_forward_report"]))
+        if ds_data.get("attribution_report") is not None:
+            lines.append(format_attribution_report(ds_data["attribution_report"]))
         lines.append("")
     if output_dir is not None:
         lines.append(f"Summary JSON written to: {output_dir / 'summary_report.json'}")
@@ -457,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wf_metric=args.wf_metric,
                 wf_window_mode=args.wf_window_mode,
                 wf_top_m=args.wf_top_m,
+                include_attribution=args.attribution_report,
             )
             sweep_payload["runs"][f"{bps:g}"] = run_summary
             if not args.emit_json:
@@ -488,6 +501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wf_metric=args.wf_metric,
         wf_window_mode=args.wf_window_mode,
         wf_top_m=args.wf_top_m,
+        include_attribution=args.attribution_report,
     )
 
     cap_tables: list[str] = []

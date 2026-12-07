@@ -41,6 +41,10 @@ from src.model.regime_ml import (
 )
 from src.model.risk_parity import OnlineERCPortfolio
 from src.model.signals import LongShortTSMOMPortfolio, OnlineTSMOMPortfolio
+from src.reporting.attribution import (
+    build_attribution_report_dict,
+    compute_suite_attribution,
+)
 from src.reporting.metrics import (
     BacktestResult,
     CostModel,
@@ -175,6 +179,7 @@ class DatasetBenchmarkReport:
     cost_model: CostModel | None = None
     pbo_report: dict[str, Any] | None = None
     walk_forward_report: dict[str, Any] | None = None
+    attribution_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -200,6 +205,8 @@ class DatasetBenchmarkReport:
             payload["pbo_report"] = self.pbo_report
         if self.walk_forward_report is not None:
             payload["walk_forward_report"] = self.walk_forward_report
+        if self.attribution_report is not None:
+            payload["attribution_report"] = self.attribution_report
         return payload
 
 
@@ -667,6 +674,7 @@ def run_dataset_benchmark(
     wf_metric: SelectionMetric = "sharpe",
     wf_window_mode: WindowMode = "expanding",
     wf_top_m: int = 1,
+    include_attribution: bool = False,
 ) -> DatasetBenchmarkReport:
     """Run all canonical strategies and baselines on a calendar-aligned dataset."""
     dataset = load_named_dataset(
@@ -811,6 +819,21 @@ def run_dataset_benchmark(
                 "skipped_reason": str(exc),
             }
 
+    attribution_payload: dict[str, Any] | None = None
+    if include_attribution:
+        try:
+            factor_set, attrs = compute_suite_attribution(
+                dataset,
+                ordered_results,
+                dataset_name=dataset_name,
+            )
+            attribution_payload = build_attribution_report_dict(factor_set, attrs)
+        except ValueError as exc:
+            attribution_payload = {
+                "dataset": dataset_name,
+                "skipped_reason": str(exc),
+            }
+
     # Epsilon-greedy multi-epsilon sweep CSV
     sweep_results: list[tuple[float, BacktestResult]] = []
     for offset, eps in enumerate(EPSILON_SWEEP_VALUES):
@@ -855,6 +878,7 @@ def run_dataset_benchmark(
         cost_model=cost_model,
         pbo_report=pbo_payload,
         walk_forward_report=wf_payload,
+        attribution_report=attribution_payload,
     )
 
 
@@ -881,6 +905,7 @@ def run_benchmark_suite(
     wf_metric: SelectionMetric = "sharpe",
     wf_window_mode: WindowMode = "expanding",
     wf_top_m: int = 1,
+    include_attribution: bool = False,
 ) -> dict[str, Any]:
     """Run benchmarks over selected datasets and optionally persist ``summary_report.json``."""
     names = (
@@ -911,6 +936,7 @@ def run_benchmark_suite(
             wf_metric=wf_metric,
             wf_window_mode=wf_window_mode,
             wf_top_m=wf_top_m,
+            include_attribution=include_attribution,
         )
         for name in names
     ]

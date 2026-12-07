@@ -1226,3 +1226,537 @@ export function computeCscvPbo(
     caveat: STATEFUL_CSCV_CAVEAT,
   };
 }
+
+/**
+ * Decode integer-bps daily factor excess returns from ``factors_<id>.json``.
+ */
+export function decodeFactorBps(rawBps, scale = 10000) {
+  const n = rawBps ? rawBps.length : 0;
+  const out = new Float64Array(n);
+  const invScale = 1.0 / scale;
+  for (let i = 0; i < n; i += 1) {
+    out[i] = rawBps[i] * invScale;
+  }
+  return out;
+}
+
+function logGamma(z) {
+  // Lanczos approximation (g=7, n=9), ~1e-15 accuracy for z > 0.
+  const coeffs = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ];
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1.0 - z);
+  }
+  const zm = z - 1.0;
+  let x = coeffs[0];
+  for (let i = 1; i < coeffs.length; i += 1) {
+    x += coeffs[i] / (zm + i);
+  }
+  const t = zm + 7.5;
+  return 0.5 * Math.log(2.0 * Math.PI) + (zm + 0.5) * Math.log(t) - t + Math.log(x);
+}
+
+function betacf(a, b, x) {
+  const maxIter = 200;
+  const eps = 3.0e-15;
+  const fpmin = 1.0e-300;
+
+  const qab = a + b;
+  const qap = a + 1.0;
+  const qam = a - 1.0;
+  let c = 1.0;
+  let d = 1.0 - (qab * x) / qap;
+  if (Math.abs(d) < fpmin) d = fpmin;
+  d = 1.0 / d;
+  let h = d;
+
+  for (let m = 1; m <= maxIter; m += 1) {
+    const m2 = 2 * m;
+    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
+    d = 1.0 + aa * d;
+    if (Math.abs(d) < fpmin) d = fpmin;
+    c = 1.0 + aa / c;
+    if (Math.abs(c) < fpmin) c = fpmin;
+    d = 1.0 / d;
+    h *= d * c;
+
+    aa = (-(a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
+    d = 1.0 + aa * d;
+    if (Math.abs(d) < fpmin) d = fpmin;
+    c = 1.0 + aa / c;
+    if (Math.abs(c) < fpmin) c = fpmin;
+    d = 1.0 / d;
+    const delta = d * c;
+    h *= delta;
+    if (Math.abs(delta - 1.0) < eps) break;
+  }
+  return h;
+}
+
+function regularizedIncompleteBeta(x, a, b) {
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  const logBeta = logGamma(a) + logGamma(b) - logGamma(a + b);
+  const front = Math.exp(a * Math.log(x) + b * Math.log(1.0 - x) - logBeta);
+  if (x < (a + 1.0) / (a + b + 2.0)) {
+    return (front * betacf(a, b, x)) / a;
+  }
+  return 1.0 - (front * betacf(b, a, 1.0 - x)) / b;
+}
+
+/**
+ * Exact two-sided Student-t p-value matching backend ``student_t_two_sided_p_value``.
+ */
+export function studentTTwoSidedPValue(tStat, df) {
+  if (!Number.isFinite(df) || df <= 0.0) return Number.NaN;
+  if (Number.isNaN(tStat)) return Number.NaN;
+  if (!Number.isFinite(tStat)) return 0.0;
+  if (tStat === 0.0) return 1.0;
+  const x = df / (df + tStat * tStat);
+  const p = regularizedIncompleteBeta(x, 0.5 * df, 0.5);
+  return Math.min(1.0, Math.max(0.0, p));
+}
+
+export function defaultNeweyWestLag(nObs, nParams = 1) {
+  const maxAllowed = Math.max(0, nObs - Math.max(2, nParams + 1));
+  if (nObs <= 2 || maxAllowed === 0) return 0;
+  const raw = Math.floor(4.0 * Math.pow(nObs / 100.0, 2.0 / 9.0));
+  return Math.min(maxAllowed, Math.max(1, raw));
+}
+
+function invertSymmetricMatrix(mat, pivotTol = 1e-10) {
+  const p = mat.length;
+  const diagScale = new Float64Array(p);
+  for (let i = 0; i < p; i += 1) {
+    const dVal = mat[i][i];
+    if (!Number.isFinite(dVal) || dVal <= 1e-15) {
+      return null;
+    }
+    diagScale[i] = Math.sqrt(dVal);
+  }
+
+  const aug = Array.from({ length: p }, (_, i) => {
+    const row = new Float64Array(2 * p);
+    const si = diagScale[i];
+    for (let j = 0; j < p; j += 1) {
+      row[j] = mat[i][j] / (si * diagScale[j]);
+    }
+    row[p + i] = 1.0;
+    return row;
+  });
+
+  for (let col = 0; col < p; col += 1) {
+    let pivotRow = col;
+    let bestAbs = Math.abs(aug[col][col]);
+    for (let r = col + 1; r < p; r += 1) {
+      const cand = Math.abs(aug[r][col]);
+      if (cand > bestAbs) {
+        bestAbs = cand;
+        pivotRow = r;
+      }
+    }
+    if (!Number.isFinite(bestAbs) || bestAbs < pivotTol) {
+      return null;
+    }
+    if (pivotRow !== col) {
+      const tmp = aug[col];
+      aug[col] = aug[pivotRow];
+      aug[pivotRow] = tmp;
+    }
+
+    const rowC = aug[col];
+    const invPivot = 1.0 / rowC[col];
+    for (let j = col; j < 2 * p; j += 1) {
+      rowC[j] *= invPivot;
+    }
+    for (let r = 0; r < p; r += 1) {
+      if (r === col) continue;
+      const factor = aug[r][col];
+      if (factor === 0.0) continue;
+      const rowR = aug[r];
+      for (let j = col; j < 2 * p; j += 1) {
+        rowR[j] -= factor * rowC[j];
+      }
+    }
+  }
+
+  const inv = Array.from({ length: p }, () => new Float64Array(p));
+  for (let i = 0; i < p; i += 1) {
+    const si = diagScale[i];
+    for (let j = 0; j < p; j += 1) {
+      inv[i][j] = aug[i][p + j] / (si * diagScale[j]);
+    }
+  }
+  for (let i = 0; i < p; i += 1) {
+    for (let j = i + 1; j < p; j += 1) {
+      const avg = 0.5 * (inv[i][j] + inv[j][i]);
+      inv[i][j] = avg;
+      inv[j][i] = avg;
+    }
+  }
+  return inv;
+}
+
+function matMulSq(a, b) {
+  const p = a.length;
+  const out = Array.from({ length: p }, () => new Float64Array(p));
+  for (let i = 0; i < p; i += 1) {
+    const rowA = a[i];
+    const rowO = out[i];
+    for (let k = 0; k < p; k += 1) {
+      const aik = rowA[k];
+      const rowB = b[k];
+      for (let j = 0; j < p; j += 1) {
+        rowO[j] += aik * rowB[j];
+      }
+    }
+  }
+  return out;
+}
+
+function safeTAndP(coef, se, dof) {
+  if (se <= 1e-12) {
+    if (Math.abs(coef) <= 1e-12) {
+      return { tStat: 0.0, pValue: 1.0 };
+    }
+    return { tStat: null, pValue: 0.0 };
+  }
+  const tStat = coef / se;
+  return { tStat, pValue: studentTTwoSidedPValue(tStat, dof) };
+}
+
+/**
+ * Pure-JS multi-factor excess-return OLS with exact symmetrized Bartlett Newey-West HAC
+ * covariance matching backend ``src/reporting/attribution.py`` to <1e-10.
+ */
+export function computeFactorAttributionOLS(
+  yExcess,
+  factorCols,
+  {
+    factorIds = null,
+    factorLabels = null,
+    nwLag = null,
+    tradingDays = 252,
+    minObs = 15,
+  } = {},
+) {
+  const n = yExcess ? yExcess.length : 0;
+  const nFactors = Array.isArray(factorCols) ? factorCols.length : 0;
+  const p = nFactors + 1;
+  const dof = n - p;
+
+  if (nFactors === 0) {
+    return { valid: false, reason: "No factor series available for attribution." };
+  }
+  if (n < Math.max(minObs, p + 2) || dof < 2) {
+    return {
+      valid: false,
+      nObs: n,
+      reason: `Window has ${n} trading days; ${nFactors}-factor HAC attribution requires at least ${Math.max(minObs, p + 2)} days.`,
+    };
+  }
+  for (let k = 0; k < nFactors; k += 1) {
+    if (!factorCols[k] || factorCols[k].length !== n) {
+      return {
+        valid: false,
+        nObs: n,
+        reason: "Factor series length does not match active return window.",
+      };
+    }
+  }
+
+  const ids =
+    factorIds && factorIds.length === nFactors
+      ? factorIds
+      : Array.from({ length: nFactors }, (_, k) => `F${k + 1}`);
+  const labels =
+    factorLabels && factorLabels.length === nFactors ? factorLabels : ids;
+
+  const lag =
+    nwLag === null || nwLag === undefined
+      ? defaultNeweyWestLag(n, p)
+      : Math.min(n - 2, Math.max(0, nwLag));
+
+  const factorMeans = new Float64Array(nFactors);
+  for (let k = 0; k < nFactors; k += 1) {
+    const col = factorCols[k];
+    let s = 0.0;
+    for (let t = 0; t < n; t += 1) s += col[t];
+    const m = s / n;
+    let ss = 0.0;
+    for (let t = 0; t < n; t += 1) {
+      const d = col[t] - m;
+      ss += d * d;
+    }
+    const v = ss / (n - 1);
+    if (!Number.isFinite(v) || v <= 1e-24) {
+      return {
+        valid: false,
+        nObs: n,
+        reason: `Factor ${labels[k]} has near-zero variance over this window.`,
+      };
+    }
+    factorMeans[k] = m;
+  }
+
+  const xtx = Array.from({ length: p }, () => new Float64Array(p));
+  const xty = new Float64Array(p);
+  const xRows = new Array(n);
+
+  for (let t = 0; t < n; t += 1) {
+    const row = new Float64Array(p);
+    row[0] = 1.0;
+    for (let k = 0; k < nFactors; k += 1) {
+      row[k + 1] = factorCols[k][t];
+    }
+    xRows[t] = row;
+    const yt = yExcess[t];
+    for (let i = 0; i < p; i += 1) {
+      const ri = row[i];
+      xty[i] += ri * yt;
+      const xtxI = xtx[i];
+      for (let j = i; j < p; j += 1) {
+        xtxI[j] += ri * row[j];
+      }
+    }
+  }
+  for (let i = 0; i < p; i += 1) {
+    for (let j = i + 1; j < p; j += 1) {
+      xtx[j][i] = xtx[i][j];
+    }
+  }
+
+  const xtxInv = invertSymmetricMatrix(xtx);
+  if (!xtxInv) {
+    return {
+      valid: false,
+      nObs: n,
+      reason: "Factor design matrix is singular or collinear over this window.",
+    };
+  }
+
+  const theta = new Float64Array(p);
+  for (let i = 0; i < p; i += 1) {
+    let acc = 0.0;
+    for (let j = 0; j < p; j += 1) {
+      acc += xtxInv[i][j] * xty[j];
+    }
+    theta[i] = acc;
+  }
+
+  let ySum = 0.0;
+  for (let t = 0; t < n; t += 1) ySum += yExcess[t];
+  const meanY = ySum / n;
+
+  let tss = 0.0;
+  let rss = 0.0;
+  const scores = new Array(n);
+  for (let t = 0; t < n; t += 1) {
+    const row = xRows[t];
+    let pred = 0.0;
+    for (let j = 0; j < p; j += 1) pred += row[j] * theta[j];
+    const u = yExcess[t] - pred;
+    const dy = yExcess[t] - meanY;
+    tss += dy * dy;
+    rss += u * u;
+    const g = new Float64Array(p);
+    for (let j = 0; j < p; j += 1) g[j] = row[j] * u;
+    scores[t] = g;
+  }
+
+  const meat = Array.from({ length: p }, () => new Float64Array(p));
+  for (let t = 0; t < n; t += 1) {
+    const gt = scores[t];
+    for (let i = 0; i < p; i += 1) {
+      const gti = gt[i];
+      const mI = meat[i];
+      for (let j = i; j < p; j += 1) {
+        mI[j] += gti * gt[j];
+      }
+    }
+  }
+  for (let i = 0; i < p; i += 1) {
+    for (let j = i + 1; j < p; j += 1) {
+      meat[j][i] = meat[i][j];
+    }
+  }
+
+  for (let k = 1; k <= lag; k += 1) {
+    const w = 1.0 - k / (lag + 1);
+    for (let t = k; t < n; t += 1) {
+      const gt = scores[t];
+      const gl = scores[t - k];
+      for (let i = 0; i < p; i += 1) {
+        const gti = gt[i];
+        const gli = gl[i];
+        const mI = meat[i];
+        for (let j = i; j < p; j += 1) {
+          mI[j] += w * (gti * gl[j] + gli * gt[j]);
+        }
+      }
+    }
+    for (let i = 0; i < p; i += 1) {
+      for (let j = i + 1; j < p; j += 1) {
+        meat[j][i] = meat[i][j];
+      }
+    }
+  }
+
+  const dofScale = n / dof;
+  const covRaw = matMulSq(matMulSq(xtxInv, meat), xtxInv);
+  const ses = new Float64Array(p);
+  for (let j = 0; j < p; j += 1) {
+    ses[j] = Math.sqrt(Math.max(0.0, dofScale * covRaw[j][j]));
+  }
+
+  const dailyAlpha = theta[0];
+  const annualizedAlpha = dailyAlpha * tradingDays;
+  const annualizedAlphaSeHac = ses[0] * tradingDays;
+  const alphaStats = safeTAndP(dailyAlpha, ses[0], dof);
+
+  let rSquared = 0.0;
+  let adjRSquared = 0.0;
+  if (tss > 1e-24) {
+    rSquared = Math.min(1.0, Math.max(0.0, 1.0 - rss / tss));
+    adjRSquared = 1.0 - (1.0 - rSquared) * ((n - 1) / dof);
+  }
+
+  const residVar = Math.max(0.0, rss / dof);
+  const idiosyncraticVol = Math.sqrt(residVar) * Math.sqrt(tradingDays);
+  let informationRatio = 0.0;
+  if (idiosyncraticVol <= 1e-12) {
+    informationRatio = Math.abs(annualizedAlpha) <= 1e-12 ? 0.0 : null;
+  } else {
+    informationRatio = annualizedAlpha / idiosyncraticVol;
+  }
+
+  const exposures = [];
+  for (let k = 0; k < nFactors; k += 1) {
+    const beta = theta[k + 1];
+    const seHac = ses[k + 1];
+    const stats = safeTAndP(beta, seHac, dof);
+    const factorAnnualizedMean = factorMeans[k] * tradingDays;
+    const annualizedReturnContrib = beta * factorAnnualizedMean;
+    exposures.push({
+      id: ids[k],
+      label: labels[k],
+      beta,
+      seHac,
+      tStat: stats.tStat,
+      pValue: stats.pValue,
+      factorAnnualizedMean,
+      annualizedReturnContrib,
+    });
+  }
+
+  return {
+    valid: true,
+    nObs: n,
+    nwLag: lag,
+    dailyAlpha,
+    annualizedAlpha,
+    annualizedAlphaSeHac,
+    alphaTStat: alphaStats.tStat,
+    alphaPValue: alphaStats.pValue,
+    rSquared,
+    adjRSquared,
+    idiosyncraticVol,
+    informationRatio,
+    annualizedExcessReturn: meanY * tradingDays,
+    exposures,
+  };
+}
+
+/**
+ * Reconstruct exact stitched embargoed Walk-Forward OOS cumulative returns from
+ * backend-exported compact fold ledgers, applying exact day-0 ``boundaryCostFactor``
+ * per fold for algebraic parity (<1e-12 on unquantized traces) with Python.
+ */
+export function spliceWalkForwardTrace(
+  folds,
+  oosStart,
+  getCumTraceFn,
+  strategyIds,
+  ewDay0Factor = 1.0,
+) {
+  if (!Array.isArray(folds) || folds.length === 0) {
+    return null;
+  }
+  const oosEnd = folds[folds.length - 1][2];
+  const nOos = oosEnd - oosStart;
+  if (nOos <= 0) return null;
+
+  const oosCum = new Float64Array(nOos);
+  const foldMeta = [];
+  let prevFoldWealth = 1.0;
+
+  for (let fIdx = 0; fIdx < folds.length; fIdx += 1) {
+    const fold = folds[fIdx];
+    const winnerIdx = fold[0];
+    const testStart = fold[1];
+    const testEnd = fold[2];
+    const isScore = fold[3];
+    const oosRet = fold[4];
+    const bcf = fold[5];
+    const switchBps = fold[6];
+
+    const winnerId = strategyIds[winnerIdx];
+    const wCum = getCumTraceFn(winnerId);
+    if (!wCum || wCum.length < testEnd) return null;
+
+    const baseWealth = testStart > 0 ? 1.0 + wCum[testStart - 1] : 1.0;
+    const scale = (prevFoldWealth * bcf) / Math.max(1e-12, baseWealth);
+    let lastW = prevFoldWealth;
+
+    for (let t = testStart; t < testEnd; t += 1) {
+      const wT = Math.max(1e-12, scale * (1.0 + wCum[t]));
+      oosCum[t - oosStart] = wT - 1.0;
+      lastW = wT;
+    }
+    prevFoldWealth = lastW;
+
+    foldMeta.push({
+      foldIndex: fIdx,
+      winnerId,
+      winnerIdx,
+      testStart,
+      testEnd,
+      relStart: testStart - oosStart,
+      relEnd: testEnd - oosStart,
+      isScore,
+      oosRet,
+      boundaryCostFactor: bcf,
+      boundarySwitchBps: switchBps,
+    });
+  }
+
+  let ewOosCum = null;
+  const ewTrace = getCumTraceFn("equal_weight");
+  if (ewTrace && ewTrace.length >= oosEnd) {
+    ewOosCum = new Float64Array(nOos);
+    const ewBase = oosStart > 0 ? 1.0 + ewTrace[oosStart - 1] : 1.0;
+    const ewScale = ewDay0Factor / Math.max(1e-12, ewBase);
+    for (let t = oosStart; t < oosEnd; t += 1) {
+      ewOosCum[t - oosStart] = Math.max(1e-12, ewScale * (1.0 + ewTrace[t])) - 1.0;
+    }
+  }
+
+  return {
+    oosStart,
+    oosEnd,
+    nOos,
+    oosCum,
+    ewOosCum,
+    folds: foldMeta,
+  };
+}
+
