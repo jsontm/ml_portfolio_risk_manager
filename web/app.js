@@ -12,9 +12,11 @@ import {
   renderBootstrapFanChart,
   renderCorrAndPbo,
   renderEulerRiskBudget,
+  renderFactorAttribution,
   renderFrontier,
   renderShockReplay,
   renderTimeSeries,
+  renderWalkForwardChart,
   setupCanvas,
 } from "./js/charts.js";
 import {
@@ -22,6 +24,7 @@ import {
   computeNumeraireEProcess,
   computeRollingSharpeSeries,
   decodeDeltaPermille,
+  decodeFactorBps,
   decodeRiskFreeDaily,
   decodeTrace,
   fmtEVal,
@@ -31,6 +34,7 @@ import {
 import {
   bindQuantLabEvents,
   buildCorrPboTooltipHtml,
+  buildFactorTooltipHtml,
   buildQuantLabTooltipHtml,
   buildShockTooltipHtml,
   computeQuantLabData,
@@ -47,12 +51,14 @@ const state = {
   strategyMetaById: new Map(),
   datasetCache: new Map(), // dsId -> normalized ds JSON (with by_bps map)
   weightsCache: new Map(), // dsId -> weights JSON (decoded series)
+  factorsCache: new Map(), // dsId -> decoded factors payload | null
   rfDailyCache: new Map(), // dsId -> Float64Array | null
   decodedTraceCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   drawdownCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   rollingSharpeCache: new Map(), // `${dsId}:${bps}:${stratId}` -> Float64Array
   eProcessCache: new Map(), // `${dsId}:${bps}:${stratId}:${startIdx}` -> Float64Array
   loadSeq: 0, // Monotonic sequence guard against out-of-order async chunk loads
+  factorsLoadSeq: 0, // Monotonic guard for lazy factors_<id>.json fetches
   dataset: "big",
   bps: "10",
   view: "returns",
@@ -71,6 +77,7 @@ const state = {
   hoverHeatmapCell: null,
   hoverHistBin: null,
   hoverShockBar: null,
+  hoverFactorItem: null,
   zoomRange: null, // [startIdx, endIdx]
   dragStartX: null,
   dragCurrentX: null,
@@ -80,6 +87,7 @@ const state = {
   eulerRows: [],
   corrPboHit: null,
   shockHitBars: [],
+  factorHit: null,
   plotBox: null,
   shareFlashTimer: null,
   quantLab: createQuantLabState(),
@@ -122,9 +130,14 @@ const dom = {
   qlBlockSelect: document.getElementById("ql-block-select"),
   qlReseedBtn: document.getElementById("ql-reseed-btn"),
   qlCorrActions: document.getElementById("ql-corr-actions"),
+  qlCorrSubControls: document.getElementById("ql-corr-sub-controls"),
+  qlWfSubControls: document.getElementById("ql-wf-sub-controls"),
   qlPboScope: document.getElementById("ql-pbo-scope"),
   qlShocksActions: document.getElementById("ql-shocks-actions"),
   qlShockScope: document.getElementById("ql-shock-scope"),
+  qlFactorsActions: document.getElementById("ql-factors-actions"),
+  qlFactorsSelect: document.getElementById("ql-factors-select"),
+  qlNwLagSelect: document.getElementById("ql-nw-lag-select"),
   qlReadout: document.getElementById("ql-readout"),
   chartStage: document.getElementById("chart-stage"),
   canvas: document.getElementById("main-chart"),
@@ -331,6 +344,10 @@ function renderManifestControls() {
   }
 }
 
+function isFullSpanQuantLabMode(subMode) {
+  return subMode === "shocks" || subMode === "walk_forward";
+}
+
 function renderRegimePresets() {
   const ds = getCurrentDataset();
   dom.regimePresets.innerHTML = "";
@@ -338,7 +355,7 @@ function renderRegimePresets() {
     state.view === "returns" ||
     state.view === "drawdown" ||
     state.view === "rolling_sharpe" ||
-    (state.view === "quant_lab" && state.quantLab.subMode !== "shocks") ||
+    (state.view === "quant_lab" && !isFullSpanQuantLabMode(state.quantLab.subMode)) ||
     (state.view === "weights" && state.allocMode === "euler");
   if (!ds || !supportsRegimes || !Array.isArray(ds.regime_presets)) {
     dom.regimePresets.classList.add("hidden");
@@ -397,7 +414,8 @@ function applyRegimePreset(preset) {
       dom.resetZoomBtn.classList.toggle(
         "hidden",
         state.view === "weights" ||
-          (state.view === "quant_lab" && state.quantLab.subMode === "shocks"),
+          (state.view === "quant_lab" &&
+            isFullSpanQuantLabMode(state.quantLab.subMode)),
       );
     } else {
       state.zoomRange = null;
@@ -406,6 +424,7 @@ function applyRegimePreset(preset) {
   }
   state.quantLab.bootCacheKey = null;
   state.quantLab.corrPboCacheKey = null;
+  state.quantLab.factorsCacheKey = null;
   renderRegimePresets();
   if (state.view === "quant_lab") {
     renderQuantLab(false);
@@ -722,14 +741,70 @@ function renderTable() {
   });
 }
 
+function triggerLazyFactorsLoad(dsId) {
+  if (state.factorsCache.has(dsId)) return;
+  const seq = ++state.factorsLoadSeq;
+  ensureFactorsLoaded(dsId)
+    .then(() => {
+      if (
+        seq !== state.factorsLoadSeq ||
+        state.dataset !== dsId ||
+        state.view !== "quant_lab" ||
+        state.quantLab.subMode !== "factors"
+      ) {
+        return;
+      }
+      dom.loading.classList.add("hidden");
+      state.quantLab.factorsCacheKey = null;
+      renderQuantLab(false);
+    })
+    .catch((err) => {
+      if (
+        seq !== state.factorsLoadSeq ||
+        state.dataset !== dsId ||
+        state.view !== "quant_lab" ||
+        state.quantLab.subMode !== "factors"
+      ) {
+        return;
+      }
+      dom.loading.classList.add("hidden");
+      state.factorsCache.set(dsId, null);
+      state.quantLab.factorsCacheKey = null;
+      state.quantLab.lastFactors = {
+        valid: false,
+        reason: `Unable to load factor returns (${err.message}).`,
+      };
+      renderQuantLabReadout(state.quantLab, dom, state.strategyMetaById);
+      renderChart();
+    });
+}
+
+function quantLabHintFor(subMode) {
+  if (subMode === "corr_pbo") {
+    return "Hover matrix cells for ρ · Hover bars for logit counts";
+  }
+  if (subMode === "walk_forward") {
+    return "Hover timeline for Fold Winner, IS score & real boundary switch cost";
+  }
+  if (subMode === "shocks") {
+    return "Hover crisis bars for Return, Alpha vs EW, MaxDD & Sharpe";
+  }
+  if (subMode === "factors") {
+    return "Hover waterfall or beta whiskers · Regime presets recompute HAC OLS live";
+  }
+  return "Adjust sliders or block length · Regime presets apply live";
+}
+
 function renderQuantLab(rebuildControls = false) {
   const ds = getCurrentDataset();
+  const snap = getCurrentSnapshot();
   if (!ds || !state.manifest) return;
   if (rebuildControls) {
     state.hoverIndex = null;
     state.hoverHeatmapCell = null;
     state.hoverHistBin = null;
     state.hoverShockBar = null;
+    state.hoverFactorItem = null;
     dom.tooltip.classList.add("hidden");
     renderQuantLabControls(state.quantLab, {
       dom,
@@ -740,25 +815,32 @@ function renderQuantLab(rebuildControls = false) {
     renderRegimePresets();
     dom.resetZoomBtn.classList.toggle(
       "hidden",
-      state.quantLab.subMode === "shocks" || state.zoomRange === null,
+      isFullSpanQuantLabMode(state.quantLab.subMode) || state.zoomRange === null,
     );
   }
   if (state.view === "quant_lab") {
-    dom.interactionHint.textContent =
-      state.quantLab.subMode === "corr_pbo"
-        ? "Hover matrix cells for ρ · Hover bars for logit counts"
-        : state.quantLab.subMode === "shocks"
-          ? "Hover crisis bars for Return, Alpha vs EW, MaxDD & Sharpe"
-          : "Adjust sliders or block length · Regime presets apply live";
+    dom.interactionHint.textContent = quantLabHintFor(state.quantLab.subMode);
   }
+
+  let factorsData = undefined;
+  if (state.quantLab.subMode === "factors") {
+    if (state.factorsCache.has(ds.id)) {
+      factorsData = state.factorsCache.get(ds.id);
+    } else {
+      triggerLazyFactorsLoad(ds.id);
+    }
+  }
+
   computeQuantLabData(state.quantLab, {
     ds,
+    snap,
     bps: state.bps,
     zoomRange: state.zoomRange,
     manifest: state.manifest,
     visible: state.visible,
     getTrace: getDecodedTrace,
     rfDaily: getRiskFreeDaily(ds.id),
+    factorsData,
   });
   renderQuantLabReadout(state.quantLab, dom, state.strategyMetaById);
   renderChart();
@@ -774,6 +856,7 @@ function renderChart() {
   ctx.clearRect(0, 0, width, height);
   state.corrPboHit = null;
   state.shockHitBars = [];
+  state.factorHit = null;
 
   if (state.view === "frontier") {
     state.plotBox = null;
@@ -821,6 +904,14 @@ function renderChart() {
         hoverHeatmapCell: state.hoverHeatmapCell,
         hoverHistBin: state.hoverHistBin,
       });
+    } else if (state.quantLab.subMode === "walk_forward") {
+      state.plotBox = renderWalkForwardChart(ctx, width, height, {
+        dates: ds.dates,
+        wfData: state.quantLab.lastWf,
+        strategyMetaById: state.strategyMetaById,
+        theme: state.theme,
+        hoverIndex: state.hoverIndex,
+      });
     } else if (state.quantLab.subMode === "shocks") {
       state.plotBox = null;
       state.shockHitBars = renderShockReplay(ctx, width, height, {
@@ -828,6 +919,21 @@ function renderChart() {
         metric: state.quantLab.shockMetric,
         theme: state.theme,
         hoverShockBar: state.hoverShockBar,
+      });
+    } else if (state.quantLab.subMode === "factors") {
+      state.plotBox = null;
+      const fTarget = state.quantLab.factorsTarget;
+      const targetLabel =
+        fTarget === "__custom_blend__"
+          ? "★ Active Custom Blend"
+          : state.strategyMetaById.get(fTarget)?.short_label || fTarget;
+      const fCache = state.factorsCache.get(ds.id);
+      state.factorHit = renderFactorAttribution(ctx, width, height, {
+        attrData: state.quantLab.lastFactors,
+        targetLabel,
+        factorModelType: fCache ? fCache.model_type : "equity_style",
+        theme: state.theme,
+        hoverFactorItem: state.hoverFactorItem,
       });
     } else {
       const startIdx = state.quantLab.lastBlend
@@ -1198,6 +1304,20 @@ function updateShockTooltip(clientX, clientY) {
   positionTooltip(clientX, clientY);
 }
 
+function updateFactorTooltip(clientX, clientY) {
+  const html = buildFactorTooltipHtml({
+    hoverFactorItem: state.hoverFactorItem,
+    attrData: state.quantLab.lastFactors,
+  });
+  if (!html) {
+    dom.tooltip.classList.add("hidden");
+    return;
+  }
+  dom.tooltip.innerHTML = html;
+  dom.tooltip.classList.remove("hidden");
+  positionTooltip(clientX, clientY);
+}
+
 function buildShareUrl() {
   const url = new URL(window.location.href);
   url.hash = "";
@@ -1209,7 +1329,7 @@ function buildShareUrl() {
   if (
     state.activeRegime &&
     state.activeRegime !== "full" &&
-    !(state.view === "quant_lab" && state.quantLab.subMode === "shocks")
+    !(state.view === "quant_lab" && isFullSpanQuantLabMode(state.quantLab.subMode))
   ) {
     p.set("regime", state.activeRegime);
   }
@@ -1253,6 +1373,9 @@ function buildShareUrl() {
     } else if (ql.subMode === "corr_pbo") {
       p.set("matrix", ql.matrixMode);
       p.set("scope", ql.pboScope);
+    } else if (ql.subMode === "walk_forward") {
+      p.set("wfmetric", ql.wfMetric);
+      p.set("wfwin", ql.wfWindow);
     } else if (ql.subMode === "shocks") {
       p.set("shockmetric", ql.shockMetric);
       p.set("shockscope", ql.shockScope);
@@ -1261,6 +1384,18 @@ function buildShareUrl() {
         "blend",
         ql.slots.map((s) => `${s.id}:${Math.round(s.rawWeight)}`).join(","),
       );
+    } else if (ql.subMode === "factors") {
+      p.set("fstrat", ql.factorsTarget);
+      if (ql.nwLag !== "auto") {
+        p.set("nwlag", String(ql.nwLag));
+      }
+      if (ql.factorsTarget === "__custom_blend__") {
+        p.set("rebal", ql.rebalMode);
+        p.set(
+          "blend",
+          ql.slots.map((s) => `${s.id}:${Math.round(s.rawWeight)}`).join(","),
+        );
+      }
     }
   }
   // Explicitly omit embed=1 so shared links always open in full standalone mode
@@ -1391,9 +1526,14 @@ function applySanitizedUrlParams(params) {
     qlParam === "blend" ||
     qlParam === "stress" ||
     qlParam === "corr_pbo" ||
-    qlParam === "shocks"
+    qlParam === "walk_forward" ||
+    qlParam === "shocks" ||
+    qlParam === "factors"
   ) {
     state.quantLab.subMode = qlParam;
+    if (qlParam === "corr_pbo" || qlParam === "walk_forward") {
+      state.quantLab.pboWfPane = qlParam;
+    }
   }
 
   const rebalParam = params.get("rebal");
@@ -1438,6 +1578,20 @@ function applySanitizedUrlParams(params) {
     state.quantLab.pboScope = scopeParam;
   }
 
+  const wfMetricParam = params.get("wfmetric");
+  if (
+    wfMetricParam === "sharpe" ||
+    wfMetricParam === "calmar" ||
+    wfMetricParam === "return"
+  ) {
+    state.quantLab.wfMetric = wfMetricParam;
+  }
+
+  const wfWinParam = params.get("wfwin");
+  if (wfWinParam === "expanding" || wfWinParam === "rolling") {
+    state.quantLab.wfWindow = wfWinParam;
+  }
+
   const shockMetricParam = params.get("shockmetric");
   if (
     shockMetricParam === "ret" ||
@@ -1450,6 +1604,24 @@ function applySanitizedUrlParams(params) {
   const shockScopeParam = params.get("shockscope");
   if (shockScopeParam === "regime" || shockScopeParam === "preset") {
     state.quantLab.shockScope = shockScopeParam;
+  }
+
+  const fstratParam = params.get("fstrat");
+  if (fstratParam === "__custom_blend__" || fstratParam === "__blend__") {
+    state.quantLab.factorsTarget = "__custom_blend__";
+  } else if (fstratParam && validStratIds.has(fstratParam)) {
+    state.quantLab.factorsTarget = fstratParam;
+  }
+
+  const nwLagParam = params.get("nwlag");
+  if (
+    nwLagParam === "auto" ||
+    nwLagParam === "0" ||
+    nwLagParam === "5" ||
+    nwLagParam === "10" ||
+    nwLagParam === "21"
+  ) {
+    state.quantLab.nwLag = nwLagParam;
   }
 
   const viewParam = params.get("view");
@@ -1534,6 +1706,33 @@ async function ensureWeightsLoaded(dsId) {
   return payload;
 }
 
+async function ensureFactorsLoaded(dsId) {
+  if (state.factorsCache.has(dsId)) return state.factorsCache.get(dsId);
+  const meta = state.manifest.datasets[dsId];
+  if (!meta || !meta.factors_file) {
+    state.factorsCache.set(dsId, null);
+    return null;
+  }
+  dom.loading.textContent = `Loading ${meta.short_label} factor series...`;
+  dom.loading.classList.remove("hidden");
+  const raw = await fetchJsonStrict(meta.factors_file);
+  const scale = Number(raw.scale) || 10000;
+  const decoded = {
+    id: raw.id,
+    model_type: raw.model_type || "equity_style",
+    n_periods: raw.n_periods || 0,
+    factors: Array.isArray(raw.factors)
+      ? raw.factors.map((f) => ({
+          id: f.id,
+          label: f.label || f.id,
+          values: decodeFactorBps(f.excess_bps, scale),
+        }))
+      : [],
+  };
+  state.factorsCache.set(dsId, decoded);
+  return decoded;
+}
+
 function setReturnMode(nextMode) {
   state.returnMode = nextMode === "eprocess" ? "eprocess" : "wealth";
   dom.returnModeGroup.querySelectorAll("[data-return-mode]").forEach((btn) => {
@@ -1578,6 +1777,7 @@ async function setView(nextView) {
   state.hoverHeatmapCell = null;
   state.hoverHistBin = null;
   state.hoverShockBar = null;
+  state.hoverFactorItem = null;
   dom.tooltip.classList.add("hidden");
 
   document.querySelectorAll("[data-view]").forEach((btn) => {
@@ -1606,7 +1806,8 @@ async function setView(nextView) {
   dom.tableStage.classList.toggle("hidden", !isTable);
   dom.resetZoomBtn.classList.toggle(
     "hidden",
-    (!isTimeSeries && !(isQuantLab && state.quantLab.subMode !== "shocks")) ||
+    (!isTimeSeries &&
+      !(isQuantLab && !isFullSpanQuantLabMode(state.quantLab.subMode))) ||
       state.zoomRange === null,
   );
 
@@ -1617,11 +1818,7 @@ async function setView(nextView) {
         ? "Hover asset bars for causal Weight vs. signed Euler RC"
         : "Hover timeline to inspect portfolio weights"
       : isQuantLab
-        ? state.quantLab.subMode === "corr_pbo"
-          ? "Hover matrix cells for ρ · Hover bars for logit counts"
-          : state.quantLab.subMode === "shocks"
-            ? "Hover crisis bars for Return, Alpha vs EW, MaxDD & Sharpe"
-            : "Adjust sliders or block length · Regime presets apply live"
+        ? quantLabHintFor(state.quantLab.subMode)
         : isTimeSeries
           ? "Drag to zoom · Double-click to reset"
           : "Hover any bubble to inspect risk, DSR & E-Val";
@@ -1644,6 +1841,27 @@ async function setView(nextView) {
   } else if (isTable) {
     renderTable();
   } else if (isQuantLab) {
+    if (state.quantLab.subMode === "factors") {
+      const targetDs = state.dataset;
+      const seq = ++state.factorsLoadSeq;
+      try {
+        await ensureFactorsLoaded(targetDs);
+        if (seq !== state.factorsLoadSeq || state.dataset !== targetDs || state.view !== "quant_lab") {
+          return;
+        }
+        dom.loading.classList.add("hidden");
+      } catch (err) {
+        if (seq !== state.factorsLoadSeq || state.dataset !== targetDs || state.view !== "quant_lab") {
+          return;
+        }
+        dom.loading.classList.add("hidden");
+        state.factorsCache.set(targetDs, null);
+        state.quantLab.lastFactors = {
+          valid: false,
+          reason: `Unable to load factor returns (${err.message}).`,
+        };
+      }
+    }
     renderQuantLab(true);
   } else {
     renderChart();
@@ -1661,9 +1879,12 @@ async function setBps(nextBps) {
   state.hoverHeatmapCell = null;
   state.hoverHistBin = null;
   state.hoverShockBar = null;
+  state.hoverFactorItem = null;
   state.quantLab.bootCacheKey = null;
   state.quantLab.corrPboCacheKey = null;
+  state.quantLab.wfCacheKey = null;
   state.quantLab.shocksCacheKey = null;
+  state.quantLab.factorsCacheKey = null;
   dom.tooltip.classList.add("hidden");
 
   document.querySelectorAll("[data-bps]").forEach((btn) => {
@@ -1704,9 +1925,12 @@ async function setDataset(nextDs) {
   state.hoverHeatmapCell = null;
   state.hoverHistBin = null;
   state.hoverShockBar = null;
+  state.hoverFactorItem = null;
   state.quantLab.bootCacheKey = null;
   state.quantLab.corrPboCacheKey = null;
+  state.quantLab.wfCacheKey = null;
   state.quantLab.shocksCacheKey = null;
+  state.quantLab.factorsCacheKey = null;
   dom.tooltip.classList.add("hidden");
   dom.resetZoomBtn.classList.add("hidden");
 
@@ -1724,6 +1948,9 @@ async function setDataset(nextDs) {
       await ensureWeightsLoaded(nextDs);
       if (seq !== state.loadSeq) return;
       renderAllocationLegend();
+    } else if (state.view === "quant_lab" && state.quantLab.subMode === "factors") {
+      await ensureFactorsLoaded(nextDs);
+      if (seq !== state.loadSeq) return;
     }
     dom.loading.classList.add("hidden");
     updateDatasetMetaAndKpis();
@@ -1817,6 +2044,7 @@ function bindEvents() {
     state.activeRegime = "full";
     state.quantLab.bootCacheKey = null;
     state.quantLab.corrPboCacheKey = null;
+    state.quantLab.factorsCacheKey = null;
     dom.resetZoomBtn.classList.add("hidden");
     renderRegimePresets();
     if (state.view === "quant_lab") {
@@ -1917,6 +2145,34 @@ function bindEvents() {
       return;
     }
 
+    if (state.view === "quant_lab" && state.quantLab.subMode === "factors") {
+      let nextItem = null;
+      const fh = state.factorHit;
+      if (fh) {
+        if (Array.isArray(fh.waterfallBars)) {
+          nextItem =
+            fh.waterfallBars.find(
+              (b) => x >= b.x && x < b.x + b.w && y >= b.y && y <= b.y + b.h,
+            ) || null;
+        }
+        if (!nextItem && Array.isArray(fh.betaRows)) {
+          nextItem =
+            fh.betaRows.find(
+              (r) => x >= r.x && x < r.x + r.w && y >= r.y && y <= r.y + r.h,
+            ) || null;
+        }
+      }
+      const changed =
+        (nextItem?.panel ?? "") !== (state.hoverFactorItem?.panel ?? "") ||
+        (nextItem?.idx ?? -1) !== (state.hoverFactorItem?.idx ?? -1);
+      if (changed) {
+        state.hoverFactorItem = nextItem;
+        renderChart();
+      }
+      updateFactorTooltip(evt.clientX, evt.clientY);
+      return;
+    }
+
     if (!state.plotBox) return;
     const { pad, plotW, startIdx, endIdx } = state.plotBox;
     const clampedX = Math.max(pad.left, Math.min(pad.left + plotW, x));
@@ -1977,6 +2233,7 @@ function bindEvents() {
         state.activeRegime = null;
         state.quantLab.bootCacheKey = null;
         state.quantLab.corrPboCacheKey = null;
+        state.quantLab.factorsCacheKey = null;
         dom.resetZoomBtn.classList.remove("hidden");
         renderRegimePresets();
       }
@@ -1990,6 +2247,7 @@ function bindEvents() {
       state.activeRegime = "full";
       state.quantLab.bootCacheKey = null;
       state.quantLab.corrPboCacheKey = null;
+      state.quantLab.factorsCacheKey = null;
       dom.resetZoomBtn.classList.add("hidden");
       renderRegimePresets();
       if (state.view === "quant_lab") {
@@ -2008,6 +2266,7 @@ function bindEvents() {
     state.hoverHeatmapCell = null;
     state.hoverHistBin = null;
     state.hoverShockBar = null;
+    state.hoverFactorItem = null;
     dom.tooltip.classList.add("hidden");
     renderChart();
   });
@@ -2090,7 +2349,7 @@ async function init() {
     if (
       regimeParam &&
       regimeParam !== "full" &&
-      !(initialView === "quant_lab" && state.quantLab.subMode === "shocks")
+      !(initialView === "quant_lab" && isFullSpanQuantLabMode(state.quantLab.subMode))
     ) {
       const ds = getCurrentDataset();
       const matched =

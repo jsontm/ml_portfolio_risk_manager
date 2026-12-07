@@ -6,7 +6,7 @@
     <title>ML Portfolio Risk Manager — Interactive Backtest Explorer &amp; Quant Lab</title>
     <meta
       name="description"
-      content="Interactive strictly causal backtest explorer and Quant Lab comparing 31 classical &amp; modern Online Portfolio Selection, Multi-Horizon Vol-Scaled TSMOM, BOCPD-Schur, Contextual Meta-Allocator, Multi-Scale Dynamic &amp; Composite-Cost LB-FTRL, Online ERC, Volumetric-Barrier FTRL (2025), DtACI Conformal VaR/CVaR, and Fixed-Share AdaHedge strategies with Numeraire E-Processes, CSCV PBO, and Multi-Regime Shock Scorecards."
+      content="Interactive strictly causal backtest explorer and Quant Lab comparing 31 Online Portfolio Selection, Block-RAM (NeurIPS 2025), Cash-Collateralized Long-Short CTA, Multi-Horizon TSMOM, BOCPD-Schur, Contextual Meta-Allocator, Dynamic LB-FTRL, Online ERC/Schur, and DtACI Conformal Risk strategies with Numeraire E-Processes, Exact Embargoed Walk-Forward CV, CSCV PBO, Crisis Scorecards, and Live Newey-West HAC Factor Attribution."
     />
     <link
       rel="icon"
@@ -27,16 +27,16 @@
           <p class="eyebrow">
             <span>Online Portfolio Selection</span>
             <span class="eyebrow-sep" aria-hidden="true">/</span>
-            <span>Regime ML, Anytime-Valid Inference &amp; Quant Lab</span>
+            <span>Long-Short CTA, Anytime-Valid Inference &amp; Quant Lab v4</span>
           </p>
           <h1 class="page-title">ML Portfolio Risk Manager</h1>
           <p class="page-subtitle">
-            Compare 31 zero-lookahead strategies—spanning Multi-Horizon Vol-Scaled TSMOM,
-            BOCPD-Schur Changepoint Allocation, Contextual Meta-Learning, Multi-Scale Dynamic &amp;
-            Composite-Cost LB-FTRL, Online Risk Parity (Spinu ERC), Ward Online Schur,
-            Volumetric-Barrier FTRL (2025), DtACI Conformal VaR/CVaR, and Fixed-Share
-            AdaHedge—across four transaction-cost regimes with Numeraire E-Processes, CSCV PBO, and
-            live Quant Lab crisis scorecards.
+            Compare 31 zero-lookahead strategies—spanning Block-RAM (NeurIPS 2025), Cash-Collateralized
+            Long-Short CTA, Multi-Horizon Vol-Scaled TSMOM, BOCPD-Schur, Contextual Meta-Learning,
+            Dynamic &amp; Composite-Cost LB-FTRL, Online Risk Parity (Spinu ERC), Ward Online Schur,
+            and DtACI Conformal CVaR—across four transaction-cost regimes with Numeraire E-Processes,
+            Exact Embargoed Walk-Forward CV, CSCV PBO, Crisis Scorecards, and Live Newey-West HAC
+            Factor Attribution.
           </p>
         </div>
 
@@ -327,19 +327,20 @@
                 class="seg-btn"
                 data-ql-mode="stress"
                 aria-selected="false"
+                title="Stationary Block-Bootstrap Stress Fan (Politis &amp; Romano 1994)"
               >
-                Stress Fan
+                Stress
               </button>
               <button
                 type="button"
                 role="tab"
                 id="ql-tab-corr"
                 class="seg-btn"
-                data-ql-mode="corr_pbo"
+                data-ql-mode="pbo_wf"
                 aria-selected="false"
-                title="Ward-clustered return correlation matrix &amp; live CSCV Probability of Backtest Overfitting"
+                title="Ward-clustered correlation, CSCV PBO, and Exact Embargoed Walk-Forward CV"
               >
-                Corr &amp; PBO
+                PBO &amp; WF
               </button>
               <button
                 type="button"
@@ -352,6 +353,17 @@
               >
                 Shocks
               </button>
+              <button
+                type="button"
+                role="tab"
+                id="ql-tab-factors"
+                class="seg-btn"
+                data-ql-mode="factors"
+                aria-selected="false"
+                title="Live multi-factor excess-return OLS attribution with exact symmetrized Newey-West HAC standard errors"
+              >
+                Factors
+              </button>
             </div>
 
             <div id="ql-blend-actions" class="ql-actions">
@@ -363,7 +375,7 @@
                   Buy &amp; Hold
                 </button>
               </div>
-              <button type="button" class="preset-btn" data-ql-preset="v4_triad">v4 Triad</button>
+              <button type="button" class="preset-btn" data-ql-preset="v4_triad">v7 Triad</button>
               <button type="button" class="preset-btn" data-ql-preset="ops_conformal">OPS + CVaR</button>
               <button type="button" class="preset-btn" data-ql-preset="all_weather">All-Weather</button>
               <button type="button" id="ql-add-slot-btn" class="subtle-btn">+ Slot</button>
@@ -371,7 +383,7 @@
 
             <div id="ql-stress-actions" class="ql-actions hidden">
               <label for="ql-stress-select" class="preset-label">Target:</label>
-              <select id="ql-stress-select" class="alloc-select"></select>
+              <select id="ql-stress-select" class="alloc-select ql-select-target"></select>
               <label for="ql-block-select" class="preset-label">Block L:</label>
               <select id="ql-block-select" class="alloc-select ql-select-compact">
                 <option value="5">5d</option>
@@ -382,35 +394,80 @@
             </div>
 
             <div id="ql-corr-actions" class="ql-actions hidden">
-              <span class="preset-label">Matrix:</span>
-              <div class="control-group control-group-compact" role="radiogroup" aria-label="Correlation matrix size">
+              <div class="control-group control-group-compact" role="radiogroup" aria-label="Overfitting &amp; Walk-Forward view">
                 <button
                   type="button"
                   role="radio"
+                  id="ql-pane-corr-pbo"
                   class="seg-btn"
-                  data-corr-matrix="preset"
+                  data-pbo-wf-pane="corr_pbo"
                   aria-checked="true"
-                  title="Active preset strategies (in-cell numeric correlations)"
                 >
-                  Preset
+                  Corr &amp; PBO
                 </button>
                 <button
                   type="button"
                   role="radio"
+                  id="ql-pane-walk-forward"
                   class="seg-btn"
-                  data-corr-matrix="all"
+                  data-pbo-wf-pane="walk_forward"
                   aria-checked="false"
-                  title="All 31 strategies Ward-clustered overview"
                 >
-                  All 31
+                  Walk-Fwd
                 </button>
               </div>
-              <label for="ql-pbo-scope" class="preset-label">PBO Scope:</label>
-              <select id="ql-pbo-scope" class="alloc-select ql-select-compact">
-                <option value="all_non_bench" selected>All Non-Bench (30)</option>
-                <option value="active_preset">Active Preset</option>
-                <option value="fully_invested">Fully-Invested OPS</option>
-              </select>
+
+              <div id="ql-corr-sub-controls" class="ql-sub-controls">
+                <div class="control-group control-group-compact" role="radiogroup" aria-label="Correlation matrix size">
+                  <button
+                    type="button"
+                    role="radio"
+                    class="seg-btn"
+                    data-corr-matrix="preset"
+                    aria-checked="true"
+                    title="Active preset strategies (in-cell numeric correlations)"
+                  >
+                    Preset
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    class="seg-btn"
+                    data-corr-matrix="all"
+                    aria-checked="false"
+                    title="All 31 strategies Ward-clustered overview"
+                  >
+                    All 31
+                  </button>
+                </div>
+                <select id="ql-pbo-scope" class="alloc-select ql-select-compact" aria-label="CSCV PBO scope">
+                  <option value="all_non_bench" selected>All Non-Bench (30)</option>
+                  <option value="active_preset">Active Preset</option>
+                  <option value="fully_invested">Fully-Invested OPS</option>
+                </select>
+              </div>
+
+              <div id="ql-wf-sub-controls" class="ql-sub-controls hidden">
+                <div class="control-group control-group-compact" role="radiogroup" aria-label="Walk-Forward selection metric">
+                  <button type="button" role="radio" class="seg-btn" data-wf-metric="sharpe" aria-checked="true">
+                    Sharpe
+                  </button>
+                  <button type="button" role="radio" class="seg-btn" data-wf-metric="calmar" aria-checked="false">
+                    Calmar
+                  </button>
+                  <button type="button" role="radio" class="seg-btn" data-wf-metric="return" aria-checked="false">
+                    Return
+                  </button>
+                </div>
+                <div class="control-group control-group-compact" role="radiogroup" aria-label="Walk-Forward training window">
+                  <button type="button" role="radio" class="seg-btn" data-wf-win="expanding" aria-checked="true">
+                    Expanding
+                  </button>
+                  <button type="button" role="radio" class="seg-btn" data-wf-win="rolling" aria-checked="false">
+                    Rolling
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div id="ql-shocks-actions" class="ql-actions hidden">
@@ -430,6 +487,19 @@
               <select id="ql-shock-scope" class="alloc-select ql-select-compact">
                 <option value="regime" selected>Regime Suite</option>
                 <option value="preset">Active Preset</option>
+              </select>
+            </div>
+
+            <div id="ql-factors-actions" class="ql-actions hidden">
+              <label for="ql-factors-select" class="preset-label">Target:</label>
+              <select id="ql-factors-select" class="alloc-select ql-select-target"></select>
+              <label for="ql-nw-lag-select" class="preset-label">NW Lag:</label>
+              <select id="ql-nw-lag-select" class="alloc-select ql-select-compact">
+                <option value="auto" selected>Auto</option>
+                <option value="0">0 (HC1)</option>
+                <option value="5">5d</option>
+                <option value="10">10d</option>
+                <option value="21">21d</option>
               </select>
             </div>
           </div>

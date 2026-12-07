@@ -593,13 +593,25 @@ body.is-embed .explorer-panel {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.38rem;
+  gap: 0.34rem;
 }
 
 .ql-select-compact {
   padding: 0.24rem 0.45rem;
   font-family: var(--font-mono);
   font-size: 0.73rem;
+}
+
+.ql-select-target {
+  max-width: 218px;
+  padding: 0.24rem 0.45rem;
+  font-size: 0.74rem;
+}
+
+.ql-sub-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
 }
 
 .ql-slots-grid {

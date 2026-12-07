@@ -31,6 +31,7 @@ FAMILY_COLORS: dict[str, str] = {
     "Modern OPS": "#ea580c",
     "Risk Parity": "#0891b2",
     "Trend & Regime": "#0284c7",
+    "Long-Short": "#c026d3",
     "Meta-Allocator": "#9333ea",
     "FTRL Predictor": "#7c3aed",
     "Friction-Aware": "#e11d48",
@@ -41,6 +42,8 @@ FAMILY_COLORS: dict[str, str] = {
 
 FRONTIER_PRIORITY_STRATEGIES: tuple[str, ...] = (
     "composite_lb_ftrl",
+    "block_ram",
+    "ls_tsmom",
     "tsmom_vol_scaled",
     "bocpd_schur",
     "contextual_meta",
@@ -49,8 +52,8 @@ FRONTIER_PRIORITY_STRATEGIES: tuple[str, ...] = (
     "dynamic_lb_ftrl",
     "online_erc",
     "aci_cvar_eg",
-    "fixed_share_adahedge",
     "equal_weight",
+    "fixed_share_adahedge",
     "risk_managed_eg",
     "log_barrier_ftrl",
     "damped_ons",
@@ -383,9 +386,9 @@ def place_non_overlapping_labels(
 
     norm_points = [((px - x_lo) / x_span, (py - y_lo) / y_span) for px, py in all_points]
 
-    # Candidate radial offsets in points: 12 angles across 4 concentric rings
+    # Candidate radial offsets in points: 12 angles across 5 concentric rings
     angles_deg = (25, -25, 155, -155, 60, -60, 120, -120, 0, 180, 90, -90)
-    radii_pts = (16.0, 28.0, 42.0, 58.0)
+    radii_pts = (16.0, 28.0, 42.0, 58.0, 74.0)
     candidates: list[tuple[float, float, float]] = []
     for radius in radii_pts:
         for deg in angles_deg:
@@ -395,14 +398,14 @@ def place_non_overlapping_labels(
     placed_boxes: list[tuple[float, float, float, float]] = []
     placements: dict[str, tuple[str, tuple[float, float], str]] = {}
 
-    pad_u = 0.012
-    pad_v = 0.014
-    box_h = 14.5 / panel_height_pts
+    pad_u = 0.014
+    pad_v = 0.018
+    box_h = 16.5 / panel_height_pts
 
     for strat_id, label, x_val, y_val in targets:
         u0 = (x_val - x_lo) / x_span
         v0 = (y_val - y_lo) / y_span
-        box_w = (len(label) * 5.2 + 12.0) / panel_width_pts
+        box_w = (len(label) * 6.0 + 16.0) / panel_width_pts
 
         best_score = float("inf")
         best_choice: tuple[float, float, str] = (14.0, 10.0, "left")
@@ -484,15 +487,14 @@ def plot_cumulative_returns(
     candidate_featured: list[tuple[str, str, str, float, float]] = [
         ("equal_weight", "#1e293b", "--", 2.15, 0.95),
         ("composite_lb_ftrl", "#be123c", "-", 2.25, 0.96),
-        ("vb_ftrl", "#4f46e5", "-", 2.15, 0.95),
-        ("online_schur", "#b45309", "-", 2.15, 0.96),
-        ("tsmom_vol_scaled", "#0284c7", "-", 2.25, 0.98),
-        ("bocpd_schur", "#0ea5e9", "-.", 2.1, 0.95),
-        ("contextual_meta", "#a855f7", "-", 2.15, 0.96),
-        ("fixed_share_adahedge", "#7e22ce", ":", 1.95, 0.90),
-        ("online_erc", "#0891b2", "-", 1.9, 0.90),
-        ("aci_cvar_eg", "#0d9488", "-", 2.15, 0.96),
-        ("risk_managed_eg", "#059669", "-", 1.85, 0.88),
+        ("block_ram", "#ea580c", "-", 2.25, 0.97),
+        ("online_schur", "#b45309", "-", 2.1, 0.95),
+        ("tsmom_vol_scaled", "#0284c7", "-", 2.2, 0.97),
+        ("ls_tsmom", "#c026d3", "-", 2.3, 0.98),
+        ("bocpd_schur", "#0ea5e9", "-.", 2.05, 0.94),
+        ("contextual_meta", "#7c3aed", "-", 2.1, 0.95),
+        ("online_erc", "#0891b2", "-", 1.85, 0.88),
+        ("aci_cvar_eg", "#0d9488", "-", 2.1, 0.95),
     ]
 
     for ax_idx, (ax, (ds_key, ds_title)) in enumerate(zip(axes, ds_list, strict=True)):
@@ -624,13 +626,13 @@ def plot_drawdowns(
     dd_candidates: list[tuple[str, str, str, float]] = [
         ("equal_weight", "#1e293b", "--", 2.0),
         ("composite_lb_ftrl", "#be123c", "-", 1.6),
+        ("block_ram", "#ea580c", "-", 1.95),
         ("online_schur", "#b45309", "-", 2.0),
-        ("tsmom_vol_scaled", "#0284c7", "-", 2.3),
-        ("bocpd_schur", "#0ea5e9", "-.", 2.05),
-        ("contextual_meta", "#a855f7", "-", 1.95),
-        ("fixed_share_adahedge", "#7e22ce", ":", 1.8),
-        ("risk_managed_eg", "#059669", "-", 2.0),
-        ("aci_cvar_eg", "#0d9488", "-", 2.2),
+        ("tsmom_vol_scaled", "#0284c7", "-", 2.2),
+        ("ls_tsmom", "#c026d3", "-", 2.35),
+        ("bocpd_schur", "#0ea5e9", "-.", 2.0),
+        ("contextual_meta", "#7c3aed", "-", 1.9),
+        ("aci_cvar_eg", "#0d9488", "-", 2.1),
     ]
 
     min_dd_seen = -50.0
@@ -655,12 +657,14 @@ def plot_drawdowns(
                 linewidth=lw,
                 alpha=0.92,
             )
-            if strat == "tsmom_vol_scaled" or (
-                strat == "aci_cvar_eg" and "tsmom_vol_scaled" not in strat_metrics
-            ) or (
-                strat == "risk_managed_eg"
-                and "tsmom_vol_scaled" not in strat_metrics
-                and "aci_cvar_eg" not in strat_metrics
+            if (
+                strat == "ls_tsmom"
+                or (strat == "tsmom_vol_scaled" and "ls_tsmom" not in strat_metrics)
+                or (
+                    strat == "aci_cvar_eg"
+                    and "ls_tsmom" not in strat_metrics
+                    and "tsmom_vol_scaled" not in strat_metrics
+                )
             ):
                 ax.fill_between(dates, dd, 0.0, color=color, alpha=0.14)
 
@@ -677,13 +681,13 @@ def plot_drawdowns(
 
         lines = ["Max Drawdown"]
         for key, disp in (
+            ("ls_tsmom", "L/S TSMOM   "),
             ("tsmom_vol_scaled", "TSMOM (Vol) "),
             ("bocpd_schur", "BOCPD-Schur "),
             ("online_schur", "Online Schur"),
-            ("contextual_meta", "Context Meta"),
             ("aci_cvar_eg", "ACI-CVaR EG "),
+            ("block_ram", "Block-RAM   "),
             ("equal_weight", "Equal-Weight"),
-            ("composite_lb_ftrl", "Comp LB-FTRL"),
         ):
             if key in strat_metrics:
                 mdd = float(strat_metrics[key]["max_drawdown"]) * 100.0
@@ -737,7 +741,7 @@ def plot_drawdowns(
         columnspacing=1.4,
     )
     fig.suptitle(
-        "Underwater Drawdown Curves: TSMOM, BOCPD-Schur & Conformal Tail-Risk Controls",
+        "Underwater Drawdown Curves: L/S CTA, Block-RAM, BOCPD-Schur & Conformal Risk Controls",
         fontsize=13.8,
         fontweight="bold",
         color="#0f172a",
@@ -919,8 +923,8 @@ def plot_risk_return_frontier(
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        ncol=min(6, len(legend_handles)),
-        bbox_to_anchor=(0.5, 0.01),
+        ncol=min(7, len(legend_handles)),
+        bbox_to_anchor=(0.5, 0.008),
         title="Strategy Family (marker area proportional to Max Drawdown)",
         title_fontsize=8.6,
     )
@@ -934,9 +938,9 @@ def plot_risk_return_frontier(
         y=0.98,
     )
     if is_hero:
-        fig.subplots_adjust(left=0.06, right=0.985, top=0.92, bottom=0.125)
+        fig.subplots_adjust(left=0.06, right=0.985, top=0.92, bottom=0.145)
     else:
-        fig.tight_layout(rect=(0.0, 0.14, 1.0, 0.93))
+        fig.tight_layout(rect=(0.0, 0.145, 1.0, 0.93))
     out = output_dir / "risk_return_frontier.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
@@ -1037,16 +1041,17 @@ def plot_metrics_and_turnover_breakdown(
         cost_ds_key = ds_list[-1][0]
     cost_strats = summary["datasets"][cost_ds_key]["strategies"]
     cost_sorted = sorted(cost_strats, key=lambda s: float(s["total_cost_drag"]), reverse=True)
-    # Show top highest-drag + key featured/v6 strategies to keep bars legible
+    # Show top highest-drag + key featured/v7 strategies to keep bars legible
     if len(cost_sorted) > 14:
-        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:6]]
+        selected_names = [str(s["strategy_name"]) for s in cost_sorted[:5]]
         for must_have in (
+            "ls_tsmom",
+            "block_ram",
             "tsmom_vol_scaled",
             "bocpd_schur",
             "contextual_meta",
             "online_schur",
             "composite_lb_ftrl",
-            "vb_ftrl",
             "aci_cvar_eg",
             "equal_weight",
         ):

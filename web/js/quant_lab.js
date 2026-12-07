@@ -1,11 +1,16 @@
 /**
- * Quant Lab controller:
+ * Quant Lab v4 controller:
  *   Sub-mode A — Custom Blend Composer (2–4 strategies, auto-normalized live
  *                sliders, daily-rebalanced vs buy-and-hold synthesis, live KPIs)
  *   Sub-mode B — Stationary Block-Bootstrap Stress Fan (Politis & Romano 1994,
  *                200 seeded geometric-block paths, paired with Equal-Weight)
  *   Sub-mode C — Ward-Clustered Correlation Matrix & Live CSCV PBO / MinBTL
  *                (exact S=10, 252 splits, zero-centered logits, stateful caveat)
+ *   Sub-mode D — Exact Embargoed Walk-Forward CV (backend fold ledgers with exact
+ *                day-0 boundary switch costs, <1e-12 algebraic splice parity)
+ *   Sub-mode E — Multi-Regime Shock Scorecard
+ *   Sub-mode F — Live Multi-Factor Excess-Return Attribution (lazy factors_<id>.json,
+ *                pure-JS OLS + exact symmetrized Bartlett Newey-West HAC)
  */
 
 import { getStrategyColor } from "./charts.js";
@@ -14,36 +19,39 @@ import {
   computeCorrelationMatrix,
   computeCscvPbo,
   computeDailyReturns,
+  computeFactorAttributionOLS,
   fmtEVal,
   fmtNum,
   fmtPct,
   normalizeAllocations,
   runStationaryBlockBootstrap,
+  spliceWalkForwardTrace,
   synthesizeCustomBlend,
   wardSeriationOrder,
 } from "./math.js";
 
 const DEFAULT_BLEND_PRESETS = {
   v4_triad: [
-    { id: "dynamic_lb_ftrl", rawWeight: 40 },
-    { id: "online_erc", rawWeight: 35 },
-    { id: "aci_cvar_eg", rawWeight: 25 },
+    { id: "block_ram", rawWeight: 35 },
+    { id: "online_schur", rawWeight: 35 },
+    { id: "ls_tsmom", rawWeight: 30 },
   ],
   ops_conformal: [
     { id: "composite_lb_ftrl", rawWeight: 50 },
     { id: "aci_cvar_eg", rawWeight: 50 },
   ],
   all_weather: [
-    { id: "vb_ftrl", rawWeight: 30 },
-    { id: "online_schur", rawWeight: 30 },
-    { id: "fixed_share_adahedge", rawWeight: 20 },
-    { id: "risk_managed_eg", rawWeight: 20 },
+    { id: "block_ram", rawWeight: 30 },
+    { id: "online_schur", rawWeight: 25 },
+    { id: "tsmom_vol_scaled", rawWeight: 25 },
+    { id: "ls_tsmom", rawWeight: 20 },
   ],
 };
 
 export function createQuantLabState() {
   return {
-    subMode: "blend", // "blend" | "stress" | "corr_pbo" | "shocks"
+    subMode: "blend", // "blend" | "stress" | "corr_pbo" | "walk_forward" | "shocks" | "factors"
+    pboWfPane: "corr_pbo", // active pane inside the "PBO & WF" tab
     rebalMode: "daily_rebal", // "daily_rebal" | "buy_and_hold"
     slots: DEFAULT_BLEND_PRESETS.v4_triad.map((s) => ({ ...s })),
     stressTarget: "__blend__",
@@ -52,16 +60,24 @@ export function createQuantLabState() {
     seed: 20260401,
     matrixMode: "preset", // "preset" | "all"
     pboScope: "all_non_bench", // "all_non_bench" | "active_preset" | "fully_invested"
+    wfMetric: "sharpe", // "sharpe" | "calmar" | "return"
+    wfWindow: "expanding", // "expanding" | "rolling"
     shockMetric: "ret", // "ret" | "dd" | "sharpe"
     shockScope: "regime", // "regime" | "preset"
+    factorsTarget: "ls_tsmom", // strategy id or "__custom_blend__"
+    nwLag: "auto", // "auto" | "0" | "5" | "10" | "21"
     lastBlend: null,
     lastBoot: null,
     lastCorr: null,
     lastPbo: null,
+    lastWf: null,
     lastShocks: null,
+    lastFactors: null,
     bootCacheKey: null,
     corrPboCacheKey: null,
+    wfCacheKey: null,
     shocksCacheKey: null,
+    factorsCacheKey: null,
   };
 }
 
@@ -119,11 +135,11 @@ function selectPboStrategyIds(pboScope, manifest, visible) {
 }
 
 const DEFAULT_SHOCK_REGIME_COHORT = [
+  "ls_tsmom",
   "tsmom_vol_scaled",
   "bocpd_schur",
   "contextual_meta",
-  "online_schur",
-  "aci_cvar_eg",
+  "block_ram",
 ];
 
 function computeDailyWindowMetrics(daily, rfSlice = null, tradingDays = 252) {
@@ -301,10 +317,28 @@ function computeShockScorecard(ql, { ds, bps, manifest, visible, getTrace, rfDai
 
 export function computeQuantLabData(
   ql,
-  { ds, bps, zoomRange, manifest, visible = null, getTrace, rfDaily = null },
+  {
+    ds,
+    snap = null,
+    bps,
+    zoomRange,
+    manifest,
+    visible = null,
+    getTrace,
+    rfDaily = null,
+    factorsData = null,
+  },
 ) {
   if (!ds || !manifest) {
-    return { blend: null, boot: null, corr: null, pbo: null, shocks: null };
+    return {
+      blend: null,
+      boot: null,
+      corr: null,
+      pbo: null,
+      wf: null,
+      shocks: null,
+      factors: null,
+    };
   }
   const n = ds.dates.length;
   const [startIdx, endIdx] = zoomRange
@@ -312,6 +346,16 @@ export function computeQuantLabData(
     : [0, n - 1];
 
   ql.slots = resolveValidSlots(ql.slots, manifest.strategies);
+  const validIds = new Set(manifest.strategies.map((s) => s.id));
+  if (
+    ql.factorsTarget !== "__custom_blend__" &&
+    !validIds.has(ql.factorsTarget)
+  ) {
+    ql.factorsTarget = validIds.has("ls_tsmom")
+      ? "ls_tsmom"
+      : "__custom_blend__";
+  }
+
   const blend = synthesizeCustomBlend(
     (stratId) => getTrace(ds.id, bps, stratId),
     ql.slots,
@@ -422,6 +466,48 @@ export function computeQuantLabData(
       });
       ql.corrPboCacheKey = cacheKey;
     }
+  } else if (ql.subMode === "walk_forward") {
+    const cacheKey = `${ds.id}:${bps}:${ql.wfMetric}:${ql.wfWindow}`;
+    if (ql.wfCacheKey !== cacheKey || !ql.lastWf) {
+      const wfRaw = snap && snap.walk_forward ? snap.walk_forward : null;
+      const runKey = `${ql.wfMetric}_${ql.wfWindow}`;
+      const runObj = wfRaw && wfRaw.runs ? wfRaw.runs[runKey] : null;
+      if (!wfRaw || !runObj || !Array.isArray(runObj.folds) || !runObj.folds.length) {
+        ql.lastWf = {
+          valid: false,
+          reason:
+            "Embargoed Walk-Forward CV ledger not present in this snapshot.",
+        };
+      } else {
+        const strategyIds = (snap.strategies || []).map((s) => s.id);
+        const spliced = spliceWalkForwardTrace(
+          runObj.folds,
+          wfRaw.oos_start,
+          (sid) => getTrace(ds.id, bps, sid),
+          strategyIds,
+          wfRaw.ew_day0_factor ?? 1.0,
+        );
+        if (!spliced) {
+          ql.lastWf = {
+            valid: false,
+            reason: "Unable to splice walk-forward OOS trace for active dataset.",
+          };
+        } else {
+          ql.lastWf = {
+            valid: true,
+            metric: ql.wfMetric,
+            windowMode: ql.wfWindow,
+            minTrainDays: wfRaw.min_train_days,
+            testDays: wfRaw.test_days,
+            embargoDays: wfRaw.embargo_days,
+            oosStart: wfRaw.oos_start,
+            summary: runObj.summary,
+            spliced,
+          };
+        }
+      }
+      ql.wfCacheKey = cacheKey;
+    }
   } else if (ql.subMode === "shocks") {
     const slotSig = ql.slots.map((s) => `${s.id}:${s.rawWeight}`).join(",");
     const visSig = visible ? Array.from(visible).sort().join(",") : "";
@@ -437,6 +523,51 @@ export function computeQuantLabData(
       });
       ql.shocksCacheKey = cacheKey;
     }
+  } else if (ql.subMode === "factors") {
+    const slotSig = ql.slots.map((s) => `${s.id}:${s.rawWeight}`).join(",");
+    const factorReady = Boolean(factorsData && Array.isArray(factorsData.factors));
+    const cacheKey = `${ds.id}:${bps}:${startIdx}:${endIdx}:${ql.factorsTarget}:${ql.nwLag}:${ql.rebalMode}:${factorReady}:${ql.factorsTarget === "__custom_blend__" ? slotSig : ""}`;
+    if (ql.factorsCacheKey !== cacheKey || !ql.lastFactors) {
+      if (!factorReady) {
+        ql.lastFactors = {
+          valid: false,
+          reason:
+            factorsData === null
+              ? "Factor attribution data not available for this bundle."
+              : "Loading daily factor returns...",
+        };
+      } else {
+        const len = endIdx - startIdx + 1;
+        let stratDaily;
+        if (ql.factorsTarget === "__custom_blend__" && blend) {
+          stratDaily = blend.blendDaily;
+        } else {
+          const fullDaily = computeDailyReturns(
+            getTrace(ds.id, bps, ql.factorsTarget),
+          );
+          stratDaily = fullDaily.subarray(startIdx, endIdx + 1);
+        }
+        const yExcess = new Float64Array(len);
+        const hasRf = rfDaily && rfDaily.length >= endIdx + 1;
+        for (let i = 0; i < len; i += 1) {
+          yExcess[i] = stratDaily[i] - (hasRf ? rfDaily[startIdx + i] : 0.0);
+        }
+        const factorCols = factorsData.factors.map((f) =>
+          f.values.subarray(startIdx, endIdx + 1),
+        );
+        const factorIds = factorsData.factors.map((f) => f.id);
+        const factorLabels = factorsData.factors.map((f) => f.label);
+        const parsedLag = ql.nwLag === "auto" ? null : Number(ql.nwLag);
+        ql.lastFactors = computeFactorAttributionOLS(yExcess, factorCols, {
+          factorIds,
+          factorLabels,
+          nwLag: Number.isFinite(parsedLag) ? parsedLag : null,
+          tradingDays: 252,
+          minObs: 20,
+        });
+      }
+      ql.factorsCacheKey = cacheKey;
+    }
   }
 
   return {
@@ -444,7 +575,9 @@ export function computeQuantLabData(
     boot: ql.lastBoot,
     corr: ql.lastCorr,
     pbo: ql.lastPbo,
+    wf: ql.lastWf,
     shocks: ql.lastShocks,
+    factors: ql.lastFactors,
     startIdx,
     endIdx,
   };
@@ -463,12 +596,16 @@ export function renderQuantLabControls(
   const isBlend = ql.subMode === "blend";
   const isStress = ql.subMode === "stress";
   const isCorr = ql.subMode === "corr_pbo";
+  const isWf = ql.subMode === "walk_forward";
+  const isPboWf = isCorr || isWf;
   const isShocks = ql.subMode === "shocks";
+  const isFactors = ql.subMode === "factors";
 
+  const activeTabKey = isPboWf ? "pbo_wf" : ql.subMode;
   dom.quantLabControls.querySelectorAll("[data-ql-mode]").forEach((btn) => {
     btn.setAttribute(
       "aria-selected",
-      String(btn.getAttribute("data-ql-mode") === ql.subMode),
+      String(btn.getAttribute("data-ql-mode") === activeTabKey),
     );
   });
 
@@ -476,10 +613,19 @@ export function renderQuantLabControls(
   dom.qlBlendSlots.classList.toggle("hidden", !isBlend);
   dom.qlStressActions.classList.toggle("hidden", !isStress);
   if (dom.qlCorrActions) {
-    dom.qlCorrActions.classList.toggle("hidden", !isCorr);
+    dom.qlCorrActions.classList.toggle("hidden", !isPboWf);
+  }
+  if (dom.qlCorrSubControls) {
+    dom.qlCorrSubControls.classList.toggle("hidden", !isCorr);
+  }
+  if (dom.qlWfSubControls) {
+    dom.qlWfSubControls.classList.toggle("hidden", !isWf);
   }
   if (dom.qlShocksActions) {
     dom.qlShocksActions.classList.toggle("hidden", !isShocks);
+  }
+  if (dom.qlFactorsActions) {
+    dom.qlFactorsActions.classList.toggle("hidden", !isFactors);
   }
 
   dom.qlBlendActions.querySelectorAll("[data-rebal]").forEach((btn) => {
@@ -518,6 +664,7 @@ export function renderQuantLabControls(
         ql.slots[idx].id = sel.value;
         ql.bootCacheKey = null;
         ql.shocksCacheKey = null;
+        ql.factorsCacheKey = null;
         onUpdate(true);
       });
 
@@ -538,6 +685,7 @@ export function renderQuantLabControls(
         ql.slots[idx].rawWeight = Number(slider.value);
         ql.bootCacheKey = null;
         ql.shocksCacheKey = null;
+        ql.factorsCacheKey = null;
         // Update all percentage readouts in-place for smooth 60fps dragging
         const freshNorm = normalizeAllocations(ql.slots);
         dom.qlBlendSlots.querySelectorAll(".ql-pct").forEach((el, j) => {
@@ -562,6 +710,7 @@ export function renderQuantLabControls(
           ql.slots.splice(idx, 1);
           ql.bootCacheKey = null;
           ql.shocksCacheKey = null;
+          ql.factorsCacheKey = null;
           onUpdate(true);
         });
         row.appendChild(rmBtn);
@@ -586,15 +735,36 @@ export function renderQuantLabControls(
     }
     dom.qlStressSelect.value = ql.stressTarget;
     dom.qlBlockSelect.value = String(ql.meanBlockLength);
-  } else if (isCorr && dom.qlCorrActions) {
-    dom.qlCorrActions.querySelectorAll("[data-corr-matrix]").forEach((btn) => {
+  } else if (isPboWf && dom.qlCorrActions) {
+    dom.qlCorrActions.querySelectorAll("[data-pbo-wf-pane]").forEach((btn) => {
       btn.setAttribute(
         "aria-checked",
-        String(btn.getAttribute("data-corr-matrix") === ql.matrixMode),
+        String(btn.getAttribute("data-pbo-wf-pane") === ql.subMode),
       );
     });
-    if (dom.qlPboScope) {
-      dom.qlPboScope.value = ql.pboScope;
+    if (isCorr) {
+      dom.qlCorrActions.querySelectorAll("[data-corr-matrix]").forEach((btn) => {
+        btn.setAttribute(
+          "aria-checked",
+          String(btn.getAttribute("data-corr-matrix") === ql.matrixMode),
+        );
+      });
+      if (dom.qlPboScope) {
+        dom.qlPboScope.value = ql.pboScope;
+      }
+    } else if (isWf) {
+      dom.qlCorrActions.querySelectorAll("[data-wf-metric]").forEach((btn) => {
+        btn.setAttribute(
+          "aria-checked",
+          String(btn.getAttribute("data-wf-metric") === ql.wfMetric),
+        );
+      });
+      dom.qlCorrActions.querySelectorAll("[data-wf-win]").forEach((btn) => {
+        btn.setAttribute(
+          "aria-checked",
+          String(btn.getAttribute("data-wf-win") === ql.wfWindow),
+        );
+      });
     }
   } else if (isShocks && dom.qlShocksActions) {
     dom.qlShocksActions.querySelectorAll("[data-shock-metric]").forEach((btn) => {
@@ -605,6 +775,24 @@ export function renderQuantLabControls(
     });
     if (dom.qlShockScope) {
       dom.qlShockScope.value = ql.shockScope;
+    }
+  } else if (isFactors && dom.qlFactorsSelect) {
+    if (dom.qlFactorsSelect.options.length !== manifest.strategies.length + 1) {
+      dom.qlFactorsSelect.innerHTML = "";
+      const blendOpt = document.createElement("option");
+      blendOpt.value = "__custom_blend__";
+      blendOpt.textContent = "★ Active Custom Blend";
+      dom.qlFactorsSelect.appendChild(blendOpt);
+      manifest.strategies.forEach((st) => {
+        const opt = document.createElement("option");
+        opt.value = st.id;
+        opt.textContent = `${st.short_label} (${st.family})`;
+        dom.qlFactorsSelect.appendChild(opt);
+      });
+    }
+    dom.qlFactorsSelect.value = ql.factorsTarget;
+    if (dom.qlNwLagSelect) {
+      dom.qlNwLagSelect.value = String(ql.nwLag);
     }
   }
 }
@@ -944,14 +1132,163 @@ export function renderQuantLabReadout(ql, dom, strategyMetaById = null) {
       `,
       )
       .join("");
+  } else if (ql.subMode === "walk_forward") {
+    const wf = ql.lastWf;
+    if (!wf || !wf.valid) {
+      dom.qlReadout.innerHTML = `
+        <div class="ql-stat ql-stat-wide">
+          <span class="ql-stat-label">Walk-Forward CV</span>
+          <span class="ql-stat-val">${wf?.reason || "Unavailable"}</span>
+        </div>
+      `;
+      return;
+    }
+    const s = wf.summary;
+    const degStr =
+      s.is_oos_ratio !== null && s.is_oos_ratio !== undefined
+        ? `${s.is_oos_ratio.toFixed(2)}×`
+        : "n/a";
+    const items = [
+      {
+        label: "OOS Sharpe",
+        val: fmtNum(s.oos_sharpe, 2),
+        cls: s.oos_sharpe >= s.ew_sharpe ? "is-positive" : "is-negative",
+        sub: `EW ${fmtNum(s.ew_sharpe, 2)} · ${wf.windowMode === "rolling" ? "Rolling" : "Expanding"}`,
+      },
+      {
+        label: "OOS Net Ret",
+        val: fmtPct(s.oos_ret, 1, true),
+        cls: s.oos_ret >= s.ew_ret ? "is-positive" : "",
+        sub: `CAGR ${fmtPct(s.oos_cagr, 1, true)} · DD -${(s.oos_max_dd * 100).toFixed(1)}%`,
+      },
+      {
+        label: "IS → OOS Decay",
+        val: degStr,
+        cls:
+          s.is_oos_ratio !== null && s.is_oos_ratio >= 0.5
+            ? "is-positive"
+            : s.is_oos_ratio !== null
+              ? "is-negative"
+              : "",
+        sub: `Mean IS SR ${fmtNum(s.mean_is_sharpe, 2)}`,
+      },
+      {
+        label: "OOS E-Value",
+        val: fmtEVal(s.oos_e_value),
+        cls:
+          s.oos_e_value !== null && s.oos_e_value >= 1.0
+            ? "is-positive"
+            : "is-negative",
+        sub: `${wf.spliced.folds.length} folds · ${wf.embargoDays}d embargo`,
+      },
+      {
+        label: "Switch Drag",
+        val: `${s.n_switches} switches`,
+        cls: "",
+        sub: `${s.switch_cost_bps.toFixed(1)} bps · ${fmtPct(-s.switch_drag, 1, true)} drag`,
+      },
+    ];
+    dom.qlReadout.innerHTML = items
+      .map(
+        (it) => `
+        <div class="ql-stat">
+          <span class="ql-stat-label">${it.label}</span>
+          <span class="ql-stat-val ${it.cls}">${it.val}</span>
+          <span class="ql-stat-sub">${it.sub}</span>
+        </div>
+      `,
+      )
+      .join("");
+  } else if (ql.subMode === "factors") {
+    const attr = ql.lastFactors;
+    if (!attr || !attr.valid) {
+      dom.qlReadout.innerHTML = `
+        <div class="ql-stat ql-stat-wide">
+          <span class="ql-stat-label">Factor Attribution (NW HAC)</span>
+          <span class="ql-stat-val">${attr?.reason || "Loading factor returns..."}</span>
+        </div>
+      `;
+      return;
+    }
+    const alphaCls =
+      attr.annualizedAlpha > 0
+        ? "is-positive"
+        : attr.annualizedAlpha < 0
+          ? "is-negative"
+          : "";
+    const alphaT =
+      attr.alphaTStat !== null && Number.isFinite(attr.alphaTStat)
+        ? `t=${attr.alphaTStat >= 0 ? "+" : ""}${attr.alphaTStat.toFixed(2)}`
+        : "exact";
+    const irVal =
+      attr.informationRatio !== null && Number.isFinite(attr.informationRatio)
+        ? `${attr.informationRatio >= 0 ? "+" : ""}${attr.informationRatio.toFixed(2)}`
+        : "n/a";
+    const dominant = [...attr.exposures].sort(
+      (a, b) =>
+        Math.abs(b.annualizedReturnContrib) - Math.abs(a.annualizedReturnContrib) ||
+        Math.abs(b.beta) - Math.abs(a.beta),
+    )[0];
+    const items = [
+      {
+        label: "Ann. Alpha (HAC)",
+        val: `${fmtPct(attr.annualizedAlpha, 2, true)}/yr`,
+        cls: alphaCls,
+        sub: `${alphaT} · p=${attr.alphaPValue.toFixed(3)}`,
+      },
+      {
+        label: "Factor R²",
+        val: `${(attr.rSquared * 100).toFixed(1)}%`,
+        cls: attr.rSquared <= 0.5 ? "is-positive" : "",
+        sub: `Adj ${(attr.adjRSquared * 100).toFixed(1)}% · NW L=${attr.nwLag}`,
+      },
+      {
+        label: "Idio. Vol",
+        val: `${(attr.idiosyncraticVol * 100).toFixed(1)}%/yr`,
+        cls: "",
+        sub: `Excess ${fmtPct(attr.annualizedExcessReturn, 1, true)}/yr`,
+      },
+      {
+        label: "Info. Ratio",
+        val: irVal,
+        cls:
+          attr.informationRatio !== null && attr.informationRatio > 0
+            ? "is-positive"
+            : attr.informationRatio !== null && attr.informationRatio < 0
+              ? "is-negative"
+              : "",
+        sub: "Ann. Alpha / Idio. Vol",
+      },
+      {
+        label: "Dominant Factor",
+        val: dominant ? dominant.label : "n/a",
+        cls: "",
+        sub: dominant
+          ? `β=${dominant.beta >= 0 ? "+" : ""}${dominant.beta.toFixed(2)} · ${fmtPct(dominant.annualizedReturnContrib, 1, true)}/yr`
+          : "",
+      },
+    ];
+    dom.qlReadout.innerHTML = items
+      .map(
+        (it) => `
+        <div class="ql-stat">
+          <span class="ql-stat-label">${it.label}</span>
+          <span class="ql-stat-val ${it.cls}">${it.val}</span>
+          <span class="ql-stat-sub">${it.sub}</span>
+        </div>
+      `,
+      )
+      .join("");
   }
 }
 
 export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
   dom.quantLabControls.querySelectorAll("[data-ql-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const next = btn.getAttribute("data-ql-mode");
-      if (next && next !== ql.subMode) {
+      const clicked = btn.getAttribute("data-ql-mode");
+      if (!clicked) return;
+      const next = clicked === "pbo_wf" ? ql.pboWfPane || "corr_pbo" : clicked;
+      if (next !== ql.subMode) {
         ql.subMode = next;
         onUpdate(true);
       }
@@ -965,6 +1302,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
         ql.rebalMode = next;
         ql.bootCacheKey = null;
         ql.shocksCacheKey = null;
+        ql.factorsCacheKey = null;
         onUpdate(true);
       }
     });
@@ -977,6 +1315,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
         ql.slots = DEFAULT_BLEND_PRESETS[key].map((s) => ({ ...s }));
         ql.bootCacheKey = null;
         ql.shocksCacheKey = null;
+        ql.factorsCacheKey = null;
         onUpdate(true);
       }
     });
@@ -991,6 +1330,7 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
     ql.slots.push({ id: candidate.id, rawWeight: 20 });
     ql.bootCacheKey = null;
     ql.shocksCacheKey = null;
+    ql.factorsCacheKey = null;
     onUpdate(true);
   });
 
@@ -1013,12 +1353,48 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
   });
 
   if (dom.qlCorrActions) {
+    dom.qlCorrActions.querySelectorAll("[data-pbo-wf-pane]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextPane = btn.getAttribute("data-pbo-wf-pane");
+        if (
+          (nextPane === "corr_pbo" || nextPane === "walk_forward") &&
+          nextPane !== ql.subMode
+        ) {
+          ql.pboWfPane = nextPane;
+          ql.subMode = nextPane;
+          onUpdate(true);
+        }
+      });
+    });
+
     dom.qlCorrActions.querySelectorAll("[data-corr-matrix]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = btn.getAttribute("data-corr-matrix");
         if (next && next !== ql.matrixMode) {
           ql.matrixMode = next;
           ql.corrPboCacheKey = null;
+          onUpdate(true);
+        }
+      });
+    });
+
+    dom.qlCorrActions.querySelectorAll("[data-wf-metric]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-wf-metric");
+        if (next && next !== ql.wfMetric) {
+          ql.wfMetric = next;
+          ql.wfCacheKey = null;
+          onUpdate(true);
+        }
+      });
+    });
+
+    dom.qlCorrActions.querySelectorAll("[data-wf-win]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-wf-win");
+        if (next && next !== ql.wfWindow) {
+          ql.wfWindow = next;
+          ql.wfCacheKey = null;
           onUpdate(true);
         }
       });
@@ -1049,6 +1425,22 @@ export function bindQuantLabEvents(ql, { dom, manifest, onUpdate }) {
     dom.qlShockScope.addEventListener("change", () => {
       ql.shockScope = dom.qlShockScope.value;
       ql.shocksCacheKey = null;
+      onUpdate(true);
+    });
+  }
+
+  if (dom.qlFactorsSelect) {
+    dom.qlFactorsSelect.addEventListener("change", () => {
+      ql.factorsTarget = dom.qlFactorsSelect.value;
+      ql.factorsCacheKey = null;
+      onUpdate(true);
+    });
+  }
+
+  if (dom.qlNwLagSelect) {
+    dom.qlNwLagSelect.addEventListener("change", () => {
+      ql.nwLag = dom.qlNwLagSelect.value;
+      ql.factorsCacheKey = null;
       onUpdate(true);
     });
   }
@@ -1127,6 +1519,66 @@ export function buildQuantLabTooltipHtml(
         <div class="tooltip-row"><span class="tooltip-name">25th Percentile</span><span class="tooltip-val">${fmtPct(boot.p25[hoverIndex], 1, true)}</span></div>
         <div class="tooltip-row"><span class="tooltip-name">5th Percentile</span><span class="tooltip-val">${fmtPct(boot.p05[hoverIndex], 1, true)}</span></div>
         <div class="tooltip-row"><span class="tooltip-name"><span class="chip-swatch is-dashed" style="background:${getStrategyColor("equal_weight", theme)}"></span><span>EW P50 Median</span></span><span class="tooltip-val">${fmtPct(boot.ewP50[hoverIndex], 1, true)}</span></div>
+      </div>
+    `;
+  }
+
+  if (ql.subMode === "walk_forward" && ql.lastWf && ql.lastWf.valid) {
+    const wf = ql.lastWf;
+    const { oosStart, nOos, oosCum, ewOosCum, folds } = wf.spliced;
+    if (hoverIndex < 0 || hoverIndex >= nOos) return null;
+    const dt = ds.dates[oosStart + hoverIndex] || "";
+    const fold =
+      folds.find((f) => hoverIndex >= f.relStart && hoverIndex < f.relEnd) ||
+      folds[folds.length - 1];
+    const winnerMeta = strategyMetaById.get(fold.winnerId);
+    const winnerLbl = winnerMeta ? winnerMeta.short_label : fold.winnerId;
+    const isLabel =
+      wf.metric === "calmar"
+        ? `IS Calmar ${fmtNum(fold.isScore, 2)}`
+        : wf.metric === "return"
+          ? `IS Ret ${fmtPct(fold.isScore, 1, true)}`
+          : `IS Sharpe ${fmtNum(fold.isScore, 2)}`;
+    const switchText =
+      fold.boundarySwitchBps > 0
+        ? `${fold.boundarySwitchBps.toFixed(1)} bps`
+        : "0.0 bps (Held)";
+    const ewVal = ewOosCum ? fmtPct(ewOosCum[hoverIndex], 1, true) : "n/a";
+    return `
+      <div class="tooltip-header">
+        <span>${dt}</span>
+        <span class="tooltip-sub">Fold ${fold.foldIndex + 1} / ${folds.length}</span>
+      </div>
+      <div class="tooltip-list">
+        <div class="tooltip-row">
+          <span class="tooltip-name">
+            <span class="chip-swatch" style="background:var(--accent)"></span>
+            <span>Walk-Forward Top-1</span>
+          </span>
+          <span class="tooltip-val">${fmtPct(oosCum[hoverIndex], 1, true)}</span>
+        </div>
+        <div class="tooltip-row">
+          <span class="tooltip-name">
+            <span class="chip-swatch is-dashed" style="background:${getStrategyColor("equal_weight", theme)}"></span>
+            <span>Equal-Weight (OOS)</span>
+          </span>
+          <span class="tooltip-val">${ewVal}</span>
+        </div>
+        <div class="tooltip-row" style="border-top:1px solid var(--border);margin-top:4px;padding-top:4px">
+          <span class="tooltip-name">
+            <span class="chip-swatch" style="background:${getStrategyColor(fold.winnerId, theme)}"></span>
+            <span>Winner: ${winnerLbl}</span>
+          </span>
+          <span class="tooltip-val">${isLabel}</span>
+        </div>
+        <div class="tooltip-row">
+          <span class="tooltip-name">Fold OOS Return</span>
+          <span class="tooltip-val${fold.oosRet >= 0 ? " val-pos" : " val-neg"}">${fmtPct(fold.oosRet, 1, true)}</span>
+        </div>
+        <div class="tooltip-row">
+          <span class="tooltip-name">Boundary Switch Cost</span>
+          <span class="tooltip-val">${switchText}</span>
+        </div>
       </div>
     `;
   }
@@ -1235,3 +1687,90 @@ export function buildShockTooltipHtml({ hoverShockBar, theme }) {
     </div>
   `;
 }
+
+export function buildFactorTooltipHtml({ hoverFactorItem, attrData }) {
+  if (!hoverFactorItem || !attrData || !attrData.valid) return null;
+  const { panel, data } = hoverFactorItem;
+
+  if (panel === "waterfall") {
+    const valSign = data.val > 0 ? "+" : "";
+    const valCls = data.val >= 0 ? " val-pos" : " val-neg";
+    if (data.kind === "total") {
+      return `
+        <div class="tooltip-header">
+          <span>${data.fullLabel}</span>
+          <span class="tooltip-sub">N=${attrData.nObs}d</span>
+        </div>
+        <div class="tooltip-list">
+          <div class="tooltip-row"><span class="tooltip-name">Arith. Excess/yr</span><span class="tooltip-val${valCls}">${valSign}${data.val.toFixed(2)}%</span></div>
+          <div class="tooltip-row"><span class="tooltip-name">Explained (R²)</span><span class="tooltip-val">${(attrData.rSquared * 100).toFixed(1)}%</span></div>
+          <div class="tooltip-row"><span class="tooltip-name">Idiosyncratic Vol</span><span class="tooltip-val">${(attrData.idiosyncraticVol * 100).toFixed(2)}%/yr</span></div>
+        </div>
+      `;
+    }
+    if (data.kind === "alpha") {
+      const tStr =
+        data.tStat !== null && Number.isFinite(data.tStat)
+          ? `${data.tStat >= 0 ? "+" : ""}${data.tStat.toFixed(2)}`
+          : "exact";
+      return `
+        <div class="tooltip-header">
+          <span>${data.fullLabel}</span>
+          <span class="tooltip-sub">NW HAC L=${attrData.nwLag}</span>
+        </div>
+        <div class="tooltip-list">
+          <div class="tooltip-row"><span class="tooltip-name">Ann. Alpha</span><span class="tooltip-val${valCls}">${valSign}${data.val.toFixed(2)}%/yr</span></div>
+          <div class="tooltip-row"><span class="tooltip-name">HAC SE (Ann.)</span><span class="tooltip-val">±${data.se.toFixed(2)}%/yr</span></div>
+          <div class="tooltip-row"><span class="tooltip-name">t(HAC) / p-value</span><span class="tooltip-val">${tStr} / ${data.pValue.toFixed(3)}</span></div>
+        </div>
+      `;
+    }
+    const bSign = data.beta >= 0 ? "+" : "";
+    const fmSign = data.factorMeanAnn >= 0 ? "+" : "";
+    return `
+      <div class="tooltip-header">
+        <span>${data.fullLabel}</span>
+        <span class="tooltip-sub">Return Attribution</span>
+      </div>
+      <div class="tooltip-list">
+        <div class="tooltip-row"><span class="tooltip-name">Contrib (β·f̄)</span><span class="tooltip-val${valCls}">${valSign}${data.val.toFixed(2)}%/yr</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">Factor Beta (β)</span><span class="tooltip-val">${bSign}${data.beta.toFixed(3)}</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">Factor Mean (f̄)</span><span class="tooltip-val">${fmSign}${data.factorMeanAnn.toFixed(2)}%/yr</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">p(HAC)</span><span class="tooltip-val">${data.pValue.toFixed(3)}</span></div>
+      </div>
+    `;
+  }
+
+  if (panel === "beta") {
+    const exp = data;
+    const ci = 1.96 * exp.seHac;
+    const lo = exp.beta - ci;
+    const hi = exp.beta + ci;
+    const bSign = exp.beta >= 0 ? "+" : "";
+    const tStr =
+      exp.tStat !== null && Number.isFinite(exp.tStat)
+        ? `${exp.tStat >= 0 ? "+" : ""}${exp.tStat.toFixed(2)}`
+        : "exact";
+    const sigStr =
+      exp.pValue < 0.01
+        ? "Significant (p < 0.01)"
+        : exp.pValue < 0.05
+          ? "Significant (p < 0.05)"
+          : "Not significant (p ≥ 0.05)";
+    return `
+      <div class="tooltip-header">
+        <span>${exp.label}</span>
+        <span class="tooltip-sub">95% NW HAC CI</span>
+      </div>
+      <div class="tooltip-list">
+        <div class="tooltip-row"><span class="tooltip-name">Beta (β)</span><span class="tooltip-val">${bSign}${exp.beta.toFixed(3)}</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">95% CI</span><span class="tooltip-val">[${lo >= 0 ? "+" : ""}${lo.toFixed(2)}, ${hi >= 0 ? "+" : ""}${hi.toFixed(2)}]</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">HAC SE / t-stat</span><span class="tooltip-val">${exp.seHac.toFixed(3)} / ${tStr}</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">p(HAC)</span><span class="tooltip-val">${exp.pValue.toFixed(3)} (${sigStr})</span></div>
+        <div class="tooltip-row"><span class="tooltip-name">Return Contrib</span><span class="tooltip-val${exp.annualizedReturnContrib >= 0 ? " val-pos" : " val-neg"}">${fmtPct(exp.annualizedReturnContrib, 2, true)}/yr</span></div>
+      </div>
+    `;
+  }
+  return null;
+}
+
